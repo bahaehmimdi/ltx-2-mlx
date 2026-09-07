@@ -21,6 +21,7 @@ classifiers = [
 dependencies = [
     "ltx-core-mlx",
     "ltx-pipelines-mlx",
+    "mflux>=0.18.0",
 ]
 
 [project.optional-dependencies]
@@ -44,6 +45,17 @@ members = ["packages/*"]
 ltx-core-mlx = { workspace = true }
 ltx-pipelines-mlx = { workspace = true }
 ltx-trainer-mlx = { workspace = true }
+# Pinned to my own fork (not upstream) so this doesn't get silently swapped
+# out from under us -- e.g. by a later "switch back to a plain version pin
+# once mflux cuts a release" cleanup, or any other dependency-resolution
+# change that would pick a different mflux source. Pinned to an exact commit
+# (not a branch) so it's reproducible: bahaehmimdi/mflux@858bb7dd, which
+# contains the fix for a SeedVR2 mx.repeat() crash (mx.repeat only takes a
+# scalar int, not a per-element counts array) -- originally verified against
+# upstream's own equivalent commit (mflux-community/mflux, 1c800703):
+# upstream's own unit tests passed and a real SeedVR2.generate_image() call
+# produced pixel-identical output to the local patch it replaced.
+mflux = { git = "https://github.com/bahaehmimdi/mflux.git", rev = "858bb7dd" }
 
 [tool.ruff]
 line-length = 120
