@@ -70,6 +70,7 @@ class LTXModelConfig:
     positional_embedding_max_pos: tuple[int, ...] = (20, 2048, 2048)
     audio_positional_embedding_max_pos: tuple[int, ...] = (20,)
     norm_eps: float = 1e-6
+    ff_bias: bool = True
     # LTX-2.5 deltas (all defaulted off so LTX-2.3 checkpoints load unchanged).
     model_version: str = "2.3"
     use_keyframes_abs_pos_embedding: bool = False
@@ -119,6 +120,7 @@ class LTXModelConfig:
             audio_positional_embedding_max_pos=tuple(
                 t.get("audio_positional_embedding_max_pos", d.audio_positional_embedding_max_pos)
             ),
+            ff_bias=t.get("ff_bias", d.ff_bias),
             norm_eps=t.get("norm_eps", d.norm_eps),
             model_version=t.get("model_version", d.model_version),
             use_keyframes_abs_pos_embedding=t.get(
@@ -234,6 +236,7 @@ class LTXModel(nn.Module):
                 av_cross_head_dim=config.av_cross_head_dim,
                 ff_mult=config.ff_mult,
                 norm_eps=config.norm_eps,
+                ff_bias=config.ff_bias,
             )
             for _ in range(config.num_layers)
         ]

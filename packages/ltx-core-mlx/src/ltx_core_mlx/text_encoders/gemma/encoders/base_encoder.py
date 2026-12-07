@@ -44,7 +44,13 @@ class GemmaLanguageModel(nn.Module):
         if path is None:
             raise ValueError("model_path must be provided")
 
-        self._model, self._tokenizer = mlx_lm_load(path)
+        import mlx_lm.utils as _lm_utils
+        _orig_load_weights = nn.Module.load_weights
+        nn.Module.load_weights = lambda self_, w, **kw: _orig_load_weights(self_, w, strict=False)
+        try:
+            self._model, self._tokenizer = mlx_lm_load(path)
+        finally:
+            nn.Module.load_weights = _orig_load_weights
 
     def tokenize(self, text: str, max_length: int = 1024) -> tuple[mx.array, mx.array]:
         """Tokenize a text string with left-padding to max_length.
@@ -337,10 +343,10 @@ class Gemma4LanguageModel(GemmaLanguageModel):
         if model is None:
             raise RuntimeError("Model not loaded. Call load() first.")
         model_type = getattr(model, "model_type", None)
-        if model_type != "gemma4":
+        if not (model_type or "").startswith("gemma4"):
             raise ValueError(
                 f"Gemma4LanguageModel requires a gemma4 mlx-lm checkpoint "
-                f"(config.json model_type='gemma4'), got {model_type!r}"
+                f"(config.json model_type='gemma4*'), got {model_type!r}"
             )
         # Navigate to the inner text model (same path as get_all_hidden_states).
         inner = model

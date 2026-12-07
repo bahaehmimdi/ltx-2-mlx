@@ -272,9 +272,14 @@ class BlockStreamer:
 
     def _reload_dict(self) -> dict[str, mx.array]:
         """Re-mmap all weight files into a fresh dict."""
+        from ltx_core_mlx.utils.weights import is_pytorch_format, remap_pytorch_weights
+
         merged: dict[str, mx.array] = {}
         for path in self._weight_paths:
-            merged.update(mx.load(path))
+            raw = mx.load(path)
+            if is_pytorch_format(raw):
+                raw = remap_pytorch_weights(raw)
+            merged.update(raw)
         return merged
 
     def close(self) -> None:

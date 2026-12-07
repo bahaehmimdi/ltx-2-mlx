@@ -115,7 +115,7 @@ class PromptEncoder:
                 config = json.loads((local_te / "config.json").read_text())
             except (json.JSONDecodeError, OSError):
                 config = {}
-            if config.get("model_type") == "gemma4":
+            if config.get("model_type", "").startswith("gemma4"):
                 return str(local_te), Gemma4LanguageModel
         return self.gemma_model_id, GemmaLanguageModel
 

@@ -60,6 +60,7 @@ class BasicAVTransformerBlock(nn.Module):
         av_cross_head_dim: int = 64,
         ff_mult: float = 4.0,
         norm_eps: float = 1e-6,
+        ff_bias: bool = True,
     ):
         super().__init__()
 
@@ -133,7 +134,7 @@ class BasicAVTransformerBlock(nn.Module):
         )
 
         # ---- Video feed-forward ----
-        self.ff = FeedForward(video_dim, dim_out=video_dim, mult=ff_mult)
+        self.ff = FeedForward(video_dim, dim_out=video_dim, mult=ff_mult, bias=ff_bias)
 
         # ---- Audio feed-forward ----
         self.audio_ff = FeedForward(audio_dim, dim_out=audio_dim, mult=ff_mult)
