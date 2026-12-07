@@ -14,18 +14,13 @@ def load_split_safetensors(
 ) -> dict[str, mx.array]:
     """Load weights from a safetensors file, optionally stripping a prefix.
 
-    Uses mx.load() which natively handles bfloat16 and all MLX dtypes.
-
-    Args:
-        path: Path to the .safetensors file.
-        prefix: If provided, only keys starting with this prefix are loaded
-            and the prefix is stripped from the key names.
-
-    Returns:
-        Dict mapping parameter names to MLX arrays.
+    Auto-detects PyTorch/Lightricks key format and remaps to MLX format.
     """
     path = Path(path)
     raw = mx.load(str(path))
+
+    if is_pytorch_format(raw):
+        raw = remap_pytorch_weights(raw)
 
     if not prefix:
         return raw
@@ -103,6 +98,43 @@ def apply_quantization(
         return path in quantized_layers and isinstance(_module, nn.Linear)
 
     nn.quantize(model, group_size=group_size, bits=bits, class_predicate=_should_quantize)
+
+
+def _remap_pytorch_key(key: str) -> str:
+    """Remap a single PyTorch/Lightricks key to MLX format.
+
+    Applies the same transforms as mlx-forge at load time so raw
+    Lightricks checkpoints can be loaded without disk conversion.
+    """
+    if key.startswith("model.diffusion_model."):
+        key = "transformer." + key[len("model.diffusion_model."):]
+    # ff.net.0.proj -> ff.proj_in  (dot before ff ensures no audio_ff match)
+    key = key.replace(".ff.net.0.proj.", ".ff.proj_in.")
+    key = key.replace(".ff.net.2.", ".ff.proj_out.")
+    # audio_ff uses underscore, needs explicit pattern
+    key = key.replace("audio_ff.net.0.proj.", "audio_ff.proj_in.")
+    key = key.replace("audio_ff.net.2.", "audio_ff.proj_out.")
+    # to_out.0 -> to_out for transformer attention (connector keeps .0.)
+    if "embeddings_connector" not in key:
+        key = key.replace(".to_out.0.", ".to_out.")
+    # linear_1 -> linear1, linear_2 -> linear2 (timestep embedder MLPs)
+    key = key.replace("timestep_embedder.linear_1.", "timestep_embedder.linear1.")
+    key = key.replace("timestep_embedder.linear_2.", "timestep_embedder.linear2.")
+    return key
+
+
+def is_pytorch_format(raw: dict[str, mx.array]) -> bool:
+    """Detect if a safetensors file has PyTorch/Lightricks key format."""
+    for key in raw:
+        if key.startswith("model.diffusion_model."):
+            return True
+        break
+    return False
+
+
+def remap_pytorch_weights(raw: dict[str, mx.array]) -> dict[str, mx.array]:
+    """Remap all keys from PyTorch/Lightricks to MLX format."""
+    return {_remap_pytorch_key(k): v for k, v in raw.items()}
 
 
 def remap_audio_vae_keys(weights: dict[str, mx.array]) -> dict[str, mx.array]:
