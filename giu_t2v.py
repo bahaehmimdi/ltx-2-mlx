@@ -158,7 +158,8 @@ button:disabled{background:#444;cursor:not-allowed}
   <div class="col" style="flex:1"><label>Seed</label>
     <input type="number" id="seed" value="42">
     <label style="margin-top:6px">Frames</label>
-    <input type="number" id="frames" value="81" min="9" max="257" step="8"></div>
+    <input type="number" id="frames" value="81" min="9" max="257" step="8"
+           onchange="let v=parseInt(this.value); v=Math.round((v-1)/8)*8+1; v=Math.max(9,Math.min(257,v)); this.value=v;"></div>
 </div>
 
 <div class="row">
@@ -331,7 +332,12 @@ class Api:
 
         prompt = params["prompt"]
         seed = params["seed"]
-        n_frames = params["frames"]
+        n_frames_raw = params["frames"]
+        # LTX requires (n_frames - 1) % 8 == 0 → valid: 9,17,25,...,257
+        n_frames = round((n_frames_raw - 1) / 8) * 8 + 1
+        n_frames = max(9, min(257, n_frames))
+        if n_frames != n_frames_raw:
+            self._log(f"Adjusted frames {n_frames_raw} → {n_frames} (must satisfy (n-1)%8==0)")
         steps_key = params["steps_lora"]
         char_key = params["character"]
         effect_key = params["effect"]
