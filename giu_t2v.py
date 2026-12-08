@@ -220,6 +220,9 @@ class Api:
     def __init__(self, window):
         self.window = window
         self._stop = False
+        self._cached_prompt = None
+        self._cached_v_pos = None
+        self._cached_a_pos = None
 
     def _log(self, msg):
         self.window.evaluate_js(f"log({json.dumps(str(msg))})")
@@ -278,41 +281,54 @@ class Api:
 
         t_total_start = time.time()
 
-        # ===== Encode prompt =====
-        self._progress(2, "Loading Gemma4...")
-        self._log("Encoding prompt with Gemma4...")
-        from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
-        from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
+        # ===== Encode prompt (cached if same) =====
+        if self._cached_prompt == prompt and self._cached_v_pos is not None:
+            self._progress(10, "Reusing cached embeddings")
+            self._log(f"Reusing cached embeddings for: {prompt[:60]}...")
+            v_pos = self._cached_v_pos
+            a_pos = self._cached_a_pos if enable_audio else None
+        else:
+            self._progress(2, "Loading Gemma4...")
+            self._log("Encoding prompt with Gemma4...")
+            from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
+            from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
 
-        gemma_id = "mlx-community/gemma-3-12b-it-4bit"
-        encoder = GemmaLanguageModel(gemma_id)
-        encoder.load()
+            gemma_id = "mlx-community/gemma-3-12b-it-4bit"
+            encoder = GemmaLanguageModel(gemma_id)
+            encoder.load()
 
-        connector_path = MODEL_DIR / "connector.safetensors"
-        extractor = GemmaFeaturesExtractorV2()
-        conn_w = mx.load(str(connector_path))
-        extractor.load_weights(list(conn_w.items()), strict=False)
-        mx.eval(extractor.parameters())
-        del conn_w; gc.collect(); mx.clear_cache()
+            connector_path = MODEL_DIR / "connector.safetensors"
+            extractor = GemmaFeaturesExtractorV2()
+            conn_w = mx.load(str(connector_path))
+            extractor.load_weights(list(conn_w.items()), strict=False)
+            mx.eval(extractor.parameters())
+            del conn_w; gc.collect(); mx.clear_cache()
 
-        sys_prompt_path = Path(__file__).parent / "packages/ltx-core-mlx/src/ltx_core_mlx/text_encoders/gemma/encoders/prompts/gemma_t2v_system_prompt.txt"
-        sys_prompt = sys_prompt_path.read_text().strip()
-        full_prompt = f"{sys_prompt}\n\n{prompt}"
+            sys_prompt_path = Path(__file__).parent / "packages/ltx-core-mlx/src/ltx_core_mlx/text_encoders/gemma/encoders/prompts/gemma_t2v_system_prompt.txt"
+            sys_prompt = sys_prompt_path.read_text().strip()
+            full_prompt = f"{sys_prompt}\n\n{prompt}"
 
-        token_ids, attention_mask = encoder.tokenize(full_prompt)
-        mx.eval(token_ids, attention_mask)
-        all_hidden_states = encoder.get_all_hidden_states(token_ids, attention_mask)
-        for hs in all_hidden_states:
-            mx.eval(hs)
+            token_ids, attention_mask = encoder.tokenize(full_prompt)
+            mx.eval(token_ids, attention_mask)
+            all_hidden_states = encoder.get_all_hidden_states(token_ids, attention_mask)
+            for hs in all_hidden_states:
+                mx.eval(hs)
 
-        video_embeds, audio_embeds = extractor(all_hidden_states, attention_mask=attention_mask)
-        mx.eval(video_embeds, audio_embeds)
-        v_pos = video_embeds.astype(mx.bfloat16)
-        a_pos = audio_embeds.astype(mx.bfloat16) if enable_audio else None
+            video_embeds, audio_embeds = extractor(all_hidden_states, attention_mask=attention_mask)
+            mx.eval(video_embeds, audio_embeds)
+            v_pos = video_embeds.astype(mx.bfloat16)
+            a_pos = audio_embeds.astype(mx.bfloat16)
 
-        del encoder, extractor, all_hidden_states; gc.collect(); mx.clear_cache()
-        self._progress(10, "Gemma done")
-        self._log("Gemma done.")
+            del encoder, extractor, all_hidden_states; gc.collect(); mx.clear_cache()
+
+            self._cached_prompt = prompt
+            self._cached_v_pos = v_pos
+            self._cached_a_pos = a_pos
+            if not enable_audio:
+                a_pos = None
+
+            self._progress(10, "Gemma done")
+            self._log("Gemma done.")
 
         if self._stop: return {"error": "Stopped"}
 
