@@ -371,17 +371,35 @@ class Api:
         else:
             self._progress(2, "Loading Gemma4...")
             self._log("Encoding prompt with Gemma4...")
-            from ltx_pipelines_mlx.utils.blocks import PromptEncoder
-            prompt_enc = PromptEncoder(MODEL_DIR)
-            prompt_enc.load()
+            from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import Gemma4LanguageModel
+            from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
+            from ltx_core_mlx.utils.weights import load_split_safetensors
 
-            video_embeds, audio_embeds = prompt_enc.encode(prompt)
+            te_path = str(MODEL_DIR / "text_encoder")
+            encoder = Gemma4LanguageModel()
+            encoder.load(te_path)
+
+            extractor = GemmaFeaturesExtractorV2()
+            conn_w = load_split_safetensors(MODEL_DIR / "connector.safetensors", prefix="connector.")
+            te_w = mx.load(str(MODEL_DIR / "text_encoder/model.safetensors"))
+            tep_w = {k: te_w[k] for k in te_w if k.startswith("text_embedding_projection.")}
+            del te_w
+            merged = dict(conn_w)
+            merged.update(tep_w)
+            extractor.connector.load_weights(list(merged.items()), strict=False)
+            mx.eval(extractor.parameters())
+            del conn_w, tep_w, merged; gc.collect(); mx.clear_cache()
+
+            all_hidden_states, attention_mask = encoder.encode_all_layers(prompt)
+            for hs in all_hidden_states:
+                mx.eval(hs)
+
+            video_embeds, audio_embeds = extractor(all_hidden_states, attention_mask=attention_mask)
             mx.eval(video_embeds, audio_embeds)
             v_pos = video_embeds.astype(mx.bfloat16)
             a_pos = audio_embeds.astype(mx.bfloat16)
 
-            prompt_enc.free()
-            del prompt_enc; gc.collect(); mx.clear_cache()
+            del encoder, extractor, all_hidden_states; gc.collect(); mx.clear_cache()
 
             self._cached_prompt = prompt
             self._cached_v_pos = v_pos
