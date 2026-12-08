@@ -371,32 +371,17 @@ class Api:
         else:
             self._progress(2, "Loading Gemma4...")
             self._log("Encoding prompt with Gemma4...")
-            from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import GemmaLanguageModel
-            from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
+            from ltx_pipelines_mlx.utils.blocks import PromptEncoder
+            prompt_enc = PromptEncoder(MODEL_DIR)
+            prompt_enc.load()
 
-            gemma_id = "mlx-community/gemma-3-12b-it-4bit"
-            encoder = GemmaLanguageModel(gemma_id)
-            encoder.load()
-
-            connector_path = MODEL_DIR / "connector.safetensors"
-            extractor = GemmaFeaturesExtractorV2()
-            conn_w = mx.load(str(connector_path))
-            extractor.load_weights(list(conn_w.items()), strict=False)
-            mx.eval(extractor.parameters())
-            del conn_w; gc.collect(); mx.clear_cache()
-
-            token_ids, attention_mask = encoder.tokenize(prompt)
-            mx.eval(token_ids, attention_mask)
-            all_hidden_states = encoder.get_all_hidden_states(token_ids, attention_mask)
-            for hs in all_hidden_states:
-                mx.eval(hs)
-
-            video_embeds, audio_embeds = extractor(all_hidden_states, attention_mask=attention_mask)
+            video_embeds, audio_embeds = prompt_enc.encode(prompt)
             mx.eval(video_embeds, audio_embeds)
             v_pos = video_embeds.astype(mx.bfloat16)
             a_pos = audio_embeds.astype(mx.bfloat16)
 
-            del encoder, extractor, all_hidden_states; gc.collect(); mx.clear_cache()
+            prompt_enc.free()
+            del prompt_enc; gc.collect(); mx.clear_cache()
 
             self._cached_prompt = prompt
             self._cached_v_pos = v_pos
