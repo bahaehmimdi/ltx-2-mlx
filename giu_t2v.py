@@ -158,7 +158,7 @@ button:disabled{background:#444;cursor:not-allowed}
   <div class="col" style="flex:1"><label>Seed</label>
     <input type="number" id="seed" value="42">
     <label style="margin-top:6px">Frames</label>
-    <input type="number" id="frames" value="81" min="9" max="257" step="8"
+    <input type="number" id="frames" value="97" min="9" max="257" step="8"
            onchange="let v=parseInt(this.value); v=Math.round((v-1)/8)*8+1; v=Math.max(9,Math.min(257,v)); this.value=v;"></div>
 </div>
 
