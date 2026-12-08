@@ -420,7 +420,7 @@ class Api:
         lF, lH, lW = compute_video_latent_shape(n_frames, H_half, W_half)
         N1 = lF * lH * lW
         C = 128
-        n_audio = round(lF / 1.0 * 25 / 24.0)
+        n_audio = round(n_frames / 24.0 * 25)
         audio_shape = (1, n_audio, C)
         self._log(f"Latent: F'={lF}, H'={lH}, W'={lW}, tokens={N1}")
 
