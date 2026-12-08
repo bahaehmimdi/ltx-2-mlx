@@ -369,15 +369,69 @@ class Api:
             v_pos = self._cached_v_pos
             a_pos = self._cached_a_pos if enable_audio else None
         else:
-            self._progress(2, "Loading Gemma4...")
-            self._log("Encoding prompt with Gemma4...")
-            from ltx_core_mlx.text_encoders.gemma.encoders.base_encoder import Gemma4LanguageModel
+            self._progress(2, "Streaming Gemma4 from SSD...")
+            self._log("Encoding prompt with Gemma4 (streamed, 1 layer at a time)...")
+            import mlx.nn as nn
             from ltx_core_mlx.text_encoders.gemma.feature_extractor import GemmaFeaturesExtractorV2
             from ltx_core_mlx.utils.weights import load_split_safetensors
+            from mlx_lm import load as mlx_lm_load
 
             te_path = str(MODEL_DIR / "text_encoder")
-            encoder = Gemma4LanguageModel()
-            encoder.load(te_path)
+            old_cache_limit = mx.get_cache_limit()
+            mx.set_cache_limit(0)
+
+            _orig_lw = nn.Module.load_weights
+            nn.Module.load_weights = lambda s, w, **kw: _orig_lw(s, w, strict=False)
+            try:
+                gemma_model, gemma_tok = mlx_lm_load(te_path, lazy=True)
+            finally:
+                nn.Module.load_weights = _orig_lw
+
+            inner = gemma_model
+            for attr in ("model", "language_model", "model"):
+                if hasattr(inner, attr):
+                    inner = getattr(inner, attr)
+                if hasattr(inner, "embed_tokens"):
+                    break
+
+            tokens = gemma_tok.encode(prompt.strip())
+            max_len = 1024
+            if len(tokens) > max_len:
+                tokens = tokens[-max_len:]
+            pad_len = max_len - len(tokens)
+            pad_tok = gemma_tok.pad_token_id if hasattr(gemma_tok, 'pad_token_id') and gemma_tok.pad_token_id is not None else 0
+            token_ids = mx.array([[pad_tok] * pad_len + tokens])
+            attention_mask = mx.array([[0] * pad_len + [1] * len(tokens)])
+
+            h = inner.embed_tokens(token_ids)
+            h = h * mx.array(h.shape[-1] ** 0.5, dtype=mx.bfloat16).astype(h.dtype)
+            mx.eval(h)
+            inner.embed_tokens = None; gc.collect(); mx.clear_cache()
+
+            all_hidden_states = [h]
+
+            T = token_ids.shape[1]
+            causal_mask = mx.triu(mx.full((T, T), -1e9, dtype=mx.bfloat16), k=1)
+            pad_mask = (1 - attention_mask[:, None, None, :].astype(mx.bfloat16)) * -1e9
+            combined_mask = causal_mask[None, None, :, :] + pad_mask
+            mx.eval(combined_mask)
+
+            num_layers = len(inner.layers)
+            t_stream = time.time()
+            for i in range(num_layers):
+                h = inner.layers[i](h, mask=combined_mask, cache=None)
+                if isinstance(h, tuple):
+                    h = h[0]
+                mx.eval(h)
+                all_hidden_states.append(h)
+                inner.layers[i] = None; gc.collect(); mx.clear_cache()
+                if (i + 1) % 12 == 0:
+                    self._log(f"  Gemma4 layer {i+1}/{num_layers}")
+            self._log(f"  Gemma4 layers streamed in {time.time()-t_stream:.1f}s")
+
+            del gemma_model, gemma_tok, inner, token_ids
+            gc.collect(); mx.clear_cache()
+            mx.set_cache_limit(old_cache_limit)
 
             extractor = GemmaFeaturesExtractorV2()
             conn_w = load_split_safetensors(MODEL_DIR / "connector.safetensors", prefix="connector.")
@@ -390,16 +444,12 @@ class Api:
             mx.eval(extractor.parameters())
             del conn_w, tep_w, merged; gc.collect(); mx.clear_cache()
 
-            all_hidden_states, attention_mask = encoder.encode_all_layers(prompt)
-            for hs in all_hidden_states:
-                mx.eval(hs)
-
             video_embeds, audio_embeds = extractor(all_hidden_states, attention_mask=attention_mask)
             mx.eval(video_embeds, audio_embeds)
             v_pos = video_embeds.astype(mx.bfloat16)
             a_pos = audio_embeds.astype(mx.bfloat16)
 
-            del encoder, extractor, all_hidden_states; gc.collect(); mx.clear_cache()
+            del extractor, all_hidden_states; gc.collect(); mx.clear_cache()
 
             self._cached_prompt = prompt
             self._cached_v_pos = v_pos
