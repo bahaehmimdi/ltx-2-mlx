@@ -17,25 +17,100 @@ MODEL_DIR = Path(os.path.dirname(__file__)) / "models/ltx-2.5-mlx-bf16-distilled
 OUT_DIR = Path(os.path.expanduser("~/outputs/ltx25_t2v_gui"))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-LORA_DIR = Path(os.path.expanduser("~/Documents"))
-
-LORAS = {
-    "steps": {
-        "2-step": {"file": "ltx25_2step_r64_lora_comfyui.safetensors", "sigmas": [1.0, 0.909375, 0.0]},
-        "none (distilled default)": {"file": None, "sigmas": [1.0, 0.909375, 0.725, 0.421875, 0.0]},
-    },
-    "characters": {
-        "Mila": {"file": "mila_ltx23_lora.safetensors", "trigger": "mila"},
-        "Ashleigh Phoenix": {"file": "MisterMR_Ashleigh_Phoenix_LTX2.5.safetensors", "trigger": "ashleigh phoenix"},
-        "none": {"file": None, "trigger": ""},
-    },
-    "effects": {
-        "none": {"file": None},
-        "stage2-distill-1step": {"file": "ltx25_stage2_distill_1step_rank_128_lora_comfyui.safetensors"},
-    },
-}
+LORA_SCAN_DIRS = [
+    Path(os.path.expanduser("~/Documents")),
+    Path(os.path.expanduser("~/models-loras")),
+    Path(os.path.expanduser("~/models-loras/converted/ltx")),
+    Path(os.path.expanduser("~/models-loras/Instagirlv2.5")),
+    Path(os.path.expanduser("~/Downloads/Instagirlv2.5")),
+    Path(os.path.expanduser("~/Desktop/LoRAs by model")),
+]
 
 STAGE_2_SIGMAS = [0.909375, 0.725, 0.421875, 0.0]
+
+
+def scan_ltx_loras(scan_dirs):
+    """Auto-detect LTX LoRAs from safetensors files across multiple dirs.
+    Uses full absolute paths. Returns dict with steps/characters/effects."""
+    from safetensors import safe_open
+
+    steps = {"none (distilled default)": {"file": None, "sigmas": [1.0, 0.909375, 0.725, 0.421875, 0.0]}}
+    characters = {"none": {"file": None, "trigger": ""}}
+    effects = {"none": {"file": None}}
+    seen_paths = set()
+
+    for scan_dir in scan_dirs:
+        if not scan_dir.is_dir():
+            continue
+        for root, _, files in os.walk(str(scan_dir)):
+            for fname in files:
+                if not fname.endswith(".safetensors"):
+                    continue
+                fpath = Path(root) / fname
+                real = fpath.resolve()
+                if real in seen_paths:
+                    continue
+                if fpath.is_symlink():
+                    target = str(os.readlink(str(fpath)))
+                    if target.startswith("/Volumes/"):
+                        continue
+                seen_paths.add(real)
+                try:
+                    with safe_open(str(fpath), framework="numpy") as sf:
+                        keys = list(sf.keys())
+                        has_lora = any("lora_A" in k or "lora_down" in k for k in keys)
+                        has_ltx = any(".attn1." in k and "diffusion_model" in k for k in keys)
+                        if not (has_lora and has_ltx):
+                            continue
+                        meta = sf.metadata() or {}
+                        sigmas_str = meta.get("sigmas", "")
+                        meta_name = meta.get("name", meta.get("ss_output_name", ""))
+                        size_mb = fpath.stat().st_size / 1e6
+                        abs_path = str(fpath)
+                        fname_lower = fname.lower()
+
+                        if "stage2" in fname_lower or "stage_2" in fname_lower:
+                            label = fpath.stem.replace("_", " ").replace("comfyui", "").strip()
+                            effects[label] = {"file": abs_path}
+                        elif sigmas_str and ("step" in fname_lower or "distill" in fname_lower):
+                            sigmas = [float(s.strip()) for s in sigmas_str.split(",")]
+                            n_steps = len(sigmas) - 1
+                            label = f"{n_steps}-step"
+                            if "2step" in fname_lower or "2_step" in fname_lower:
+                                label = "2-step"
+                            steps[label] = {"file": abs_path, "sigmas": sigmas}
+                        else:
+                            display = fpath.stem
+                            generic_names = {"model", "epoch_1", "epoch_2", "epoch_3", "checkpoint"}
+                            if meta_name and meta_name.lower().replace(" ", "_") not in generic_names and meta_name != fname:
+                                display = meta_name
+                            display = display.replace("_", " ").replace("LTX2.5", "").replace("LTX2.3", "")
+                            display = display.replace("ltx25", "").replace("ltx23", "").replace(".safetensors", "")
+                            display = display.replace("comfyui", "").strip()
+                            if not display or display.lower() == "model":
+                                display = fpath.parent.name.replace("-mlx", "").replace("_", " ")
+                            trig_clean = display.lower().replace("lora", "")
+                            for rm in ["ltx23", "ltx25", "ltx 2.3", "ltx 2.5", "v1", "v2", "v3",
+                                        "32rank", "64rank", "128rank", "mlx", "safetensors",
+                                        "000000500", "000001000", "000002500", "steps", "rank"]:
+                                trig_clean = trig_clean.replace(rm, "")
+                            trigger = " ".join(trig_clean.strip().split()[:2])
+                            characters[f"{display} ({size_mb:.0f}MB)"] = {
+                                "file": abs_path, "trigger": trigger,
+                            }
+                except Exception:
+                    continue
+
+    print(f"Detected LTX LoRAs: {len(steps)-1} step, {len(characters)-1} character, {len(effects)-1} effect")
+    for cat, items in [("steps", steps), ("characters", characters), ("effects", effects)]:
+        for k, v in items.items():
+            if v.get("file"):
+                print(f"  [{cat}] {k}: {v['file']}")
+
+    return {"steps": steps, "characters": characters, "effects": effects}
+
+
+LORAS = scan_ltx_loras(LORA_SCAN_DIRS)
 
 HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>LTX-2.5 T2V</title>
@@ -352,21 +427,21 @@ class Api:
         stage1_block_sources = []
 
         if step_cfg["file"]:
-            p = LORA_DIR / step_cfg["file"]
+            p = Path(step_cfg["file"])
             stage1_lora_paths.append(p)
             stage1_block_sources.append(BlockLoraSource(
                 lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
                 strength=1.0, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP))
 
         if char_cfg["file"]:
-            p = LORA_DIR / char_cfg["file"]
+            p = Path(char_cfg["file"])
             stage1_lora_paths.append(p)
             stage1_block_sources.append(BlockLoraSource(
                 lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
                 strength=1.0, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP))
 
         if effect_cfg["file"]:
-            p = LORA_DIR / effect_cfg["file"]
+            p = Path(effect_cfg["file"])
             stage1_lora_paths.append(p)
             stage1_block_sources.append(BlockLoraSource(
                 lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
@@ -528,7 +603,7 @@ class Api:
             s2_lora_paths = []
             s2_block_sources = []
             if char_cfg["file"]:
-                p = LORA_DIR / char_cfg["file"]
+                p = Path(char_cfg["file"])
                 s2_lora_paths.append(p)
                 s2_block_sources.append(BlockLoraSource(
                     lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
