@@ -385,11 +385,7 @@ class Api:
             mx.eval(extractor.parameters())
             del conn_w; gc.collect(); mx.clear_cache()
 
-            sys_prompt_path = Path(__file__).parent / "packages/ltx-core-mlx/src/ltx_core_mlx/text_encoders/gemma/encoders/prompts/gemma_t2v_system_prompt.txt"
-            sys_prompt = sys_prompt_path.read_text().strip()
-            full_prompt = f"{sys_prompt}\n\n{prompt}"
-
-            token_ids, attention_mask = encoder.tokenize(full_prompt)
+            token_ids, attention_mask = encoder.tokenize(prompt)
             mx.eval(token_ids, attention_mask)
             all_hidden_states = encoder.get_all_hidden_states(token_ids, attention_mask)
             for hs in all_hidden_states:
