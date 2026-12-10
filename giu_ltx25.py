@@ -232,9 +232,9 @@ button:disabled{background:#444;cursor:not-allowed}
   <div class="row">
     <div class="col"><label>Resolution</label>
       <select id="colorize_res">
-        <option value="544,960">544x960 (portrait)</option>
-        <option value="960,544" selected>960x544 (landscape)</option>
-        <option value="704,480">704x480</option>
+        <option value="544,960" selected>960x544 (landscape)</option>
+        <option value="960,544">544x960 (portrait)</option>
+        <option value="480,704">704x480</option>
       </select></div>
     <div class="col">
       <div class="toggle-row"><label class="toggle"><input type="checkbox" id="colorize_single_stage" checked><span class="sl"></span></label><label>Single stage (recommended)</label></div>
@@ -504,10 +504,9 @@ class Api:
             return {"error": str(e)}
 
     COLORIZE_LORA = str(Path.home() / "Documents/ltx-2.3-22b-ic-lora-colorization-0.9.safetensors")
-    API_SERVER = "http://localhost:8420"
 
     def _colorize_impl(self, params):
-        import urllib.request
+        """Colorize: grayscale video → IC-LoRA colorization (local single-Mac, same as v2v flow)."""
         t_total = time.time()
         input_path = self._input_paths.get("colorize") or params.get("input_file")
         if not input_path:
@@ -518,7 +517,7 @@ class Api:
             return {"error": "Prompt required (use COLORIZE format)"}
 
         # Step 1: convert video to grayscale
-        self._progress(5, "Converting to grayscale...")
+        self._progress(2, "Converting to grayscale...")
         self._log("Converting video to grayscale...")
         gray_path = str(OUT_DIR / "colorize_gray.mp4")
         subprocess.run(
@@ -529,80 +528,23 @@ class Api:
             return {"error": "ffmpeg grayscale conversion failed"}
         self._log(f"Grayscale: {gray_path}")
 
-        # Step 2: POST to /v1/distributed/ltxv-duo/ic-lora
-        self._progress(10, "Submitting IC-LoRA job...")
+        # Step 2: run as V2V with the colorization LoRA (local pipeline)
         lora_str = params.get("colorize_lora_str", 1.0)
         single_stage = params.get("colorize_single_stage", True)
-        h = params.get("colorize_height", 544)
-        w = params.get("colorize_width", 960)
-        n_frames = params.get("frames", 121)
-        seed = params.get("seed", 42)
+        res_str = f"{params.get('colorize_height', 544)},{params.get('colorize_width', 960)}"
 
-        ts = int(time.time())
-        out_path = str(OUT_DIR / f"colorize_{ts}.mp4")
-        body = {
-            "prompt": prompt,
-            "lora_path": self.COLORIZE_LORA,
-            "lora_strength": lora_str,
-            "video_conditioning_path": gray_path,
-            "video_conditioning_strength": 1.0,
-            "height": h,
-            "width": w,
-            "num_frames": n_frames,
-            "frame_rate": 24,
-            "seed": seed,
-            "single_stage": single_stage,
-            "output_path": out_path,
-        }
+        v2v_params = dict(params)
+        v2v_params["mode"] = "v2v"
+        v2v_params["resolution"] = res_str
+        v2v_params["v2v_strength"] = 0.8
+        v2v_params["enable_stage2"] = not single_stage
+        v2v_params["extra_loras"] = [{"path": self.COLORIZE_LORA, "strength": lora_str}]
+        self._input_paths["v2v"] = gray_path
 
-        data = json.dumps(body).encode()
-        req = urllib.request.Request(
-            f"{self.API_SERVER}/v1/distributed/ltxv-duo/ic-lora",
-            data=data, headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                d = json.loads(resp.read())
-        except Exception as e:
-            return {"error": f"API server error: {e}"}
-
-        job_id = d.get("job_id", "")
-        poll_url = d.get("poll", f"/v1/distributed/jobs/{job_id}")
-        self._log(f"Job started: {job_id}")
-
-        # Step 3: poll until done
-        last_line = ""
-        while not self._stop:
-            time.sleep(3)
-            try:
-                with urllib.request.urlopen(f"{self.API_SERVER}{poll_url}", timeout=5) as resp:
-                    st = json.loads(resp.read())
-            except Exception:
-                continue
-
-            status = st.get("status", "")
-            progress = st.get("progress", "")
-
-            if progress and progress != last_line:
-                self._log(progress)
-                last_line = progress
-                pct_match = None
-                if "step" in progress.lower():
-                    self._progress(50, progress[:60])
-                elif "decoding" in progress.lower() or "mux" in progress.lower():
-                    self._progress(85, progress[:60])
-
-            if status == "done":
-                out_file = st.get("output_path", out_path)
-                elapsed = time.time() - t_total
-                self._progress(100, "Done!")
-                self._log(f"Colorized: {out_file}")
-                return {"video_path": out_file, "total_time": f"{elapsed:.0f}s"}
-
-            elif status == "failed":
-                err = st.get("progress", "unknown error")
-                return {"error": f"Job failed: {err}"}
-
-        return {"error": "Stopped"}
+        self._log(f"IC-LoRA colorization: {Path(self.COLORIZE_LORA).name} @ {lora_str}")
+        result = self._generate_impl(v2v_params)
+        result["total_time"] = f"{time.time() - t_total:.0f}s"
+        return result
 
     def _load_vae_encoder(self):
         from ltx_core_mlx.model.video_vae.video_vae import VideoEncoder
