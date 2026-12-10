@@ -745,9 +745,11 @@ class Api:
 
     def _encode_image(self, img_path, H_half, W_half):
         from ltx_core_mlx.components.patchifiers import VideoLatentPatchifier
-        self._log(f"Encoding image: {Path(img_path).name}")
+        H_px = (H_half // 32) * 32
+        W_px = (W_half // 32) * 32
+        self._log(f"Encoding image: {Path(img_path).name} @ {W_px}x{H_px}")
         vae_enc = self._load_vae_encoder()
-        img = Image.open(img_path).convert("RGB").resize((W_half * 8, H_half * 8))
+        img = Image.open(img_path).convert("RGB").resize((W_px, H_px))
         img_np = np.array(img).astype(np.float32) / 255.0 * 2.0 - 1.0
         img_mx = mx.array(img_np)[None].transpose(0, 3, 1, 2)[:, :, None, :, :]
         mx.eval(img_mx)
@@ -763,10 +765,12 @@ class Api:
         return tokens, n_cond
 
     def _encode_video_frames(self, video_path, H_half, W_half, max_frames=None):
-        self._log(f"Extracting frames from {Path(video_path).name}...")
+        H_px = (H_half // 32) * 32
+        W_px = (W_half // 32) * 32
+        self._log(f"Extracting frames from {Path(video_path).name} @ {W_px}x{H_px}...")
         import tempfile
         tmp = tempfile.mkdtemp()
-        cmd = ["ffmpeg", "-y", "-i", video_path, "-vf", f"scale={W_half*8}:{H_half*8}"]
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", video_path, "-vf", f"scale={W_px}:{H_px}"]
         if max_frames:
             cmd += ["-frames:v", str(max_frames)]
         cmd += [f"{tmp}/%04d.png"]
@@ -779,24 +783,27 @@ class Api:
         n_frames = round((n_frames_raw - 1) / 8) * 8 + 1
         n_frames = max(9, min(257, n_frames))
         frames = frames[:n_frames]
-        self._log(f"  {len(frames)} frames @ {W_half*8}x{H_half*8}")
+        self._log(f"  {len(frames)} frames, encoding batch...")
+
+        all_np = []
+        for fp in frames:
+            img = Image.open(str(fp)).convert("RGB")
+            all_np.append(np.array(img).astype(np.float32) / 255.0 * 2.0 - 1.0)
+        shutil.rmtree(tmp)
+        video_np = np.stack(all_np, axis=0)
+        video_mx = mx.array(video_np).transpose(0, 3, 1, 2)[None].transpose(0, 2, 1, 3, 4)
+        del all_np, video_np; gc.collect()
 
         vae_enc = self._load_vae_encoder()
-        all_lat = []
-        for i, fp in enumerate(frames):
-            img = Image.open(str(fp)).convert("RGB")
-            img_np = np.array(img).astype(np.float32) / 255.0 * 2.0 - 1.0
-            img_mx = mx.array(img_np)[None].transpose(0, 3, 1, 2)[:, :, None, :, :]
-            lat = vae_enc.encode(img_mx)
-            all_lat.append(lat)
-            if (i + 1) % 20 == 0:
-                self._log(f"  Encoded {i+1}/{len(frames)}")
-        video_lat = mx.concatenate(all_lat, axis=2)
+        video_lat = vae_enc.encode(video_mx)
+        mx.eval(video_lat)
+        del video_mx; gc.collect(); mx.clear_cache()
+        self._log(f"  VAE latent: {list(video_lat.shape)}")
+
         video_norm = vae_enc.normalize_latent(video_lat.transpose(0, 2, 3, 4, 1))
         video_bcfhw = video_norm.transpose(0, 4, 1, 2, 3)
         mx.eval(video_bcfhw)
-        del vae_enc, all_lat, video_lat, video_norm; gc.collect(); mx.clear_cache()
-        shutil.rmtree(tmp)
+        del vae_enc, video_lat, video_norm; gc.collect(); mx.clear_cache()
         return video_bcfhw, len(frames)
 
     def _apply_audio_fx(self, wav_path, params):
