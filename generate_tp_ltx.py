@@ -89,22 +89,11 @@ def run_rank0(args):
         _embed_cache = None  # set by caller: (video_embeds, audio_embeds) or None
 
         def _load_text_encoder(self):
-            if self._embed_cache is not None:
-                return
-            super()._load_text_encoder()
+            pass
 
         def _encode_text(self, prompt):
-            if self._embed_cache is not None:
-                return self._embed_cache
-            v, a = super()._encode_text(prompt)
-            mx.eval(v, a)
-            EMBED_CACHE.mkdir(parents=True, exist_ok=True)
-            import hashlib
-            key = hashlib.sha1(prompt.encode()).hexdigest()[:12]
-            mx.save_safetensors(str(EMBED_CACHE / f"{key}.safetensors"),
-                                {"video": v, "audio": a})
-            print(f"[tp] Embeddings cached ({key})", flush=True)
-            return v, a
+            assert self._embed_cache is not None, "embeddings must be pre-cached"
+            return self._embed_cache
 
         def _reload_clean_transformer(self):
             wrapper = self.dit
@@ -131,16 +120,20 @@ def run_rank0(args):
     )
     pipe.dit = tp_model
 
-    # Embedding cache: skip 7.5 GB Gemma load on repeated prompts
-    import hashlib
+    import hashlib, subprocess
     embed_key = hashlib.sha1(args.prompt.encode()).hexdigest()[:12]
     embed_path = EMBED_CACHE / f"{embed_key}.safetensors"
-    if embed_path.exists():
-        cached = mx.load(str(embed_path))
-        pipe._embed_cache = (cached["video"], cached["audio"])
-        print(f"[tp] Embeddings from cache ({embed_key})", flush=True)
-    else:
-        print(f"[tp] No embed cache, will encode with Gemma", flush=True)
+    if not embed_path.exists():
+        print(f"[tp] No cached embeddings ({embed_key}), encoding with Gemma bf16...", flush=True)
+        enc_script = str(ROOT / "encode_tp_gemma.py")
+        ret = subprocess.run([sys.executable, enc_script, args.prompt])
+        if ret.returncode != 0:
+            raise SystemExit(f"[tp] Gemma encoding failed (exit {ret.returncode})")
+        if not embed_path.exists():
+            raise SystemExit(f"[tp] Encoding finished but cache not found: {embed_path}")
+    cached = mx.load(str(embed_path))
+    pipe._embed_cache = (cached["video"], cached["audio"])
+    print(f"[tp] Embeddings from cache ({embed_key})", flush=True)
 
     print(f"[tp] Pipeline ready", flush=True)
 
