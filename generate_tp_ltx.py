@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "packages/ltx-pipelines-mlx/src"))
 
 MODEL_DIR = ROOT / "models" / "pinkcherry-ltx23-ssd"
 MILA_LORA = str(Path.home() / "Documents" / "mila_ltx23_lora.safetensors")
+EMBED_CACHE = Path.home() / ".cache" / "ltx23_embeds"
 
 
 def parse_args():
@@ -83,13 +84,28 @@ def run_rank0(args):
     print(f"[tp] Rank 0 model ready, MLX active: {mx.get_active_memory() / 2**30:.1f} GB", flush=True)
 
     class _TPPipeline(ICLoraPipeline):
-        """Subclass that stops TP rank 1 before reloading clean transformer for stage 2.
+        """TP-aware pipeline: cached embeddings + TP→streaming handoff for stage 2."""
 
-        Instead of replacing self.dit (which would leave x0_model pointing at the
-        old TP wrapper), we stop the TP ring and swap the wrapper's inner model to
-        a clean streaming transformer. x0_model still points at the same wrapper,
-        which now forwards directly (no TP send).
-        """
+        _embed_cache = None  # set by caller: (video_embeds, audio_embeds) or None
+
+        def _load_text_encoder(self):
+            if self._embed_cache is not None:
+                return
+            super()._load_text_encoder()
+
+        def _encode_text(self, prompt):
+            if self._embed_cache is not None:
+                return self._embed_cache
+            v, a = super()._encode_text(prompt)
+            mx.eval(v, a)
+            EMBED_CACHE.mkdir(parents=True, exist_ok=True)
+            import hashlib
+            key = hashlib.sha1(prompt.encode()).hexdigest()[:12]
+            mx.save_safetensors(str(EMBED_CACHE / f"{key}.safetensors"),
+                                {"video": v, "audio": a})
+            print(f"[tp] Embeddings cached ({key})", flush=True)
+            return v, a
+
         def _reload_clean_transformer(self):
             wrapper = self.dit
             if hasattr(wrapper, 'stop_tp'):
@@ -114,6 +130,18 @@ def run_rank0(args):
         low_ram_streaming=True,
     )
     pipe.dit = tp_model
+
+    # Embedding cache: skip 7.5 GB Gemma load on repeated prompts
+    import hashlib
+    embed_key = hashlib.sha1(args.prompt.encode()).hexdigest()[:12]
+    embed_path = EMBED_CACHE / f"{embed_key}.safetensors"
+    if embed_path.exists():
+        cached = mx.load(str(embed_path))
+        pipe._embed_cache = (cached["video"], cached["audio"])
+        print(f"[tp] Embeddings from cache ({embed_key})", flush=True)
+    else:
+        print(f"[tp] No embed cache, will encode with Gemma", flush=True)
+
     print(f"[tp] Pipeline ready", flush=True)
 
     out_path = os.path.expanduser(args.out)
