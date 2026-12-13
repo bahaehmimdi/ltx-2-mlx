@@ -205,6 +205,8 @@ def run_rank0(args):
         ret = subprocess.run([sys.executable, enc_script, args.prompt])
         if ret.returncode != 0:
             raise SystemExit(f"[tp] Gemma encoding failed (exit {ret.returncode})")
+        subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
+        print(f"[tp] Local memory purged after Gemma", flush=True)
     print(f"[tp] Embeddings ready: {embed_key}", flush=True)
 
     print(f"[tp] Pipeline ready", flush=True)
