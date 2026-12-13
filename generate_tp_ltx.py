@@ -68,6 +68,14 @@ def run_rank0(args):
     from ltx_core_mlx.model.transformer.model import LTXModelConfig
     from ltx_pipelines_mlx.distilled import DistilledPipeline
 
+    # Purge remote Mac memory before starting
+    remote = subprocess.run(
+        ["ssh", "drawthings-mac", "sudo purge"],
+        capture_output=True, timeout=10,
+    )
+    if remote.returncode == 0:
+        print("[tp] Remote memory purged", flush=True)
+
     ckpt = Path(args.ckpt).expanduser()
     loras = _parse_loras(args)
 
@@ -192,7 +200,7 @@ def run_rank0(args):
     # Pre-encode prompt (positive only — distilled has no CFG)
     embed_key = hashlib.sha1(args.prompt.encode()).hexdigest()[:12]
     if not (EMBED_CACHE / f"{embed_key}.safetensors").exists():
-        print(f"[tp] Encoding prompt with Gemma bf16...", flush=True)
+        print(f"[tp] Encoding prompt with Gemma 4-bit...", flush=True)
         enc_script = str(ROOT / "encode_tp_gemma.py")
         ret = subprocess.run([sys.executable, enc_script, args.prompt])
         if ret.returncode != 0:
