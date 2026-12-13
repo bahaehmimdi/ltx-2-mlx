@@ -113,6 +113,8 @@ def parse_args():
     ap.add_argument("--port", type=int, default=9999)
     ap.add_argument("--lora", action="append", default=[])
     ap.add_argument("--no-mila", action="store_true")
+    ap.add_argument("--stage1-steps", type=int, default=None)
+    ap.add_argument("--stage2-steps", type=int, default=None)
     return ap.parse_args()
 
 
@@ -219,7 +221,7 @@ def main():
     print(f"[ramext] Generating: {args.frames}f {args.height}x{args.width}, seed={args.seed}", flush=True)
 
     t0 = time.time()
-    video, audio = pipe.generate_two_stage(
+    gen_kwargs = dict(
         prompt=args.prompt,
         height=args.height,
         width=args.width,
@@ -227,6 +229,11 @@ def main():
         frame_rate=args.fps,
         seed=args.seed,
     )
+    if args.stage1_steps is not None:
+        gen_kwargs["stage1_steps"] = args.stage1_steps
+    if args.stage2_steps is not None:
+        gen_kwargs["stage2_steps"] = args.stage2_steps
+    video, audio = pipe.generate_two_stage(**gen_kwargs)
 
     # Decode + save
     from ltx_core_mlx.utils.memory import aggressive_cleanup
