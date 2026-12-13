@@ -195,10 +195,8 @@ def run_rank0(args):
             video_upscaled = self._upsample_latent(video_half)
             print(f"[tp] Upscale complete", flush=True)
 
-            # Swap TP model → streaming model + LoRA
-            new_x0 = self._swap_to_streaming()
-            stage1_result.x0_model = new_x0
-
+            # Stage 2 also on TP (LoRA already fused in shards)
+            print(f"[tp] Stage 2 on TP (same model)", flush=True)
             video, audio = self._stage2(
                 stage1_result, video_upscaled,
                 num_frames=num_frames, frame_rate=frame_rate,
@@ -206,6 +204,12 @@ def run_rank0(args):
                 extra_conditionings=[],
             )
             print(f"[tp] Stage 2 complete", flush=True)
+
+            # Release rank 1 after both stages
+            if hasattr(self.dit, 'stop_tp'):
+                self.dit.stop_tp()
+                print("[tp] Rank 1 released", flush=True)
+
             return video, audio
 
     pipe = _TPPipeline(
