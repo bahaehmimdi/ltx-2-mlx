@@ -68,7 +68,7 @@ def run_rank0(args):
     from ltx_core_mlx.model.transformer.model import LTXModelConfig
     from ltx_pipelines_mlx.distilled import DistilledPipeline
 
-    # Purge both Macs until RAM is free
+    # Purge local only (remote keeps SSD file cache hot for TP shards)
     def _free_gb(host=None):
         cmd = "vm_stat | grep 'Pages free'"
         if host:
@@ -83,17 +83,11 @@ def run_rank0(args):
                 return int(parts[1].strip().rstrip(".")) * 16384 / (1 << 30)
         return 0
 
-    for attempt in range(3):
-        subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
-        subprocess.run(["ssh", "drawthings-mac", "sudo purge"],
-                       capture_output=True, timeout=10)
-        local_free = _free_gb()
-        remote_free = _free_gb("drawthings-mac")
-        print(f"[tp] RAM purge {attempt+1} — local: {local_free:.1f} GB, "
-              f"remote: {remote_free:.1f} GB", flush=True)
-        if local_free >= 10 and remote_free >= 8:
-            break
-        import time as _t; _t.sleep(2)
+    subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
+    local_free = _free_gb()
+    remote_free = _free_gb("drawthings-mac")
+    print(f"[tp] RAM — local: {local_free:.1f} GB free, "
+          f"remote: {remote_free:.1f} GB free", flush=True)
 
     ckpt = Path(args.ckpt).expanduser()
     loras = _parse_loras(args)
@@ -195,8 +189,10 @@ def run_rank0(args):
             video_upscaled = self._upsample_latent(video_half)
             print(f"[tp] Upscale complete", flush=True)
 
-            # Stage 2 also on TP (LoRA already fused in shards)
-            print(f"[tp] Stage 2 on TP (same model)", flush=True)
+            # Stage 2: swap to streaming on local 32 GB (no purge — keep SSD cache hot)
+            new_x0 = self._swap_to_streaming()
+            stage1_result.x0_model = new_x0
+
             video, audio = self._stage2(
                 stage1_result, video_upscaled,
                 num_frames=num_frames, frame_rate=frame_rate,
@@ -204,12 +200,6 @@ def run_rank0(args):
                 extra_conditionings=[],
             )
             print(f"[tp] Stage 2 complete", flush=True)
-
-            # Release rank 1 after both stages
-            if hasattr(self.dit, 'stop_tp'):
-                self.dit.stop_tp()
-                print("[tp] Rank 1 released", flush=True)
-
             return video, audio
 
     pipe = _TPPipeline(
