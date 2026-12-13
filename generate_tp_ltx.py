@@ -200,7 +200,7 @@ def run_rank0(args):
     # Pre-encode prompt (positive only — distilled has no CFG)
     embed_key = hashlib.sha1(args.prompt.encode()).hexdigest()[:12]
     if not (EMBED_CACHE / f"{embed_key}.safetensors").exists():
-        print(f"[tp] Encoding prompt with Gemma 4-bit...", flush=True)
+        print(f"[tp] Encoding prompt with Gemma bf16...", flush=True)
         enc_script = str(ROOT / "encode_tp_gemma.py")
         ret = subprocess.run([sys.executable, enc_script, args.prompt])
         if ret.returncode != 0:
