@@ -68,34 +68,33 @@ def run_rank0(args):
     from ltx_core_mlx.model.transformer.model import LTXModelConfig
     from ltx_pipelines_mlx.distilled import DistilledPipeline
 
-    # Purge both Macs and verify enough RAM
+    # Purge both Macs and verify RAM is free
     subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
     subprocess.run(["ssh", "drawthings-mac", "sudo purge"],
                    capture_output=True, timeout=10)
 
     def _free_gb(host=None):
-        cmd = "memory_pressure | grep 'Pages free\\|Pages inactive\\|Pages purgeable'"
+        cmd = "vm_stat | grep 'Pages free'"
         if host:
             out = subprocess.run(["ssh", host, cmd], capture_output=True,
                                  text=True, timeout=10).stdout
         else:
             out = subprocess.run(["bash", "-c", cmd], capture_output=True,
                                  text=True, timeout=10).stdout
-        total = 0
         for line in out.strip().splitlines():
             parts = line.split(":")
             if len(parts) == 2:
-                total += int(parts[1].strip())
-        return total * 16384 / (1 << 30)
+                return int(parts[1].strip().rstrip(".")) * 16384 / (1 << 30)
+        return 0
 
     local_free = _free_gb()
     remote_free = _free_gb("drawthings-mac")
-    print(f"[tp] RAM — local: {local_free:.1f} GB free, remote: {remote_free:.1f} GB free",
-          flush=True)
-    if local_free < 20:
-        raise SystemExit(f"[tp] Not enough local RAM ({local_free:.1f} GB < 20 GB)")
-    if remote_free < 10:
-        raise SystemExit(f"[tp] Not enough remote RAM ({remote_free:.1f} GB < 10 GB)")
+    print(f"[tp] RAM after purge — local: {local_free:.1f} GB free, "
+          f"remote: {remote_free:.1f} GB free", flush=True)
+    if local_free < 10:
+        raise SystemExit(f"[tp] Not enough local RAM ({local_free:.1f} GB free after purge)")
+    if remote_free < 8:
+        raise SystemExit(f"[tp] Not enough remote RAM ({remote_free:.1f} GB free after purge)")
 
     ckpt = Path(args.ckpt).expanduser()
     loras = _parse_loras(args)
