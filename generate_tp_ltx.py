@@ -50,7 +50,7 @@ def parse_args():
 
 def _parse_loras(args):
     loras = []
-    if not args.no_mila and Path(MILA_LORA).exists():
+    if not args.no_mila:
         loras.append((MILA_LORA, 1.0))
     for s in args.lora:
         if ":" in s and s.rsplit(":", 1)[-1].replace(".", "", 1).isdigit():

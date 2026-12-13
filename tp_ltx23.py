@@ -48,6 +48,8 @@ _SD_REMAP = [
     (".ff.net.2.", ".ff.proj_out."),
     (".audio_ff.net.0.proj.", ".audio_ff.proj_in."),
     (".audio_ff.net.2.", ".audio_ff.proj_out."),
+    ("timestep_embedder.linear_1.", "timestep_embedder.linear1."),
+    ("timestep_embedder.linear_2.", "timestep_embedder.linear2."),
 ]
 
 _ATTN_NAMES = ("attn1", "attn2", "audio_attn1", "audio_attn2",
@@ -132,14 +134,23 @@ def shard_block_weights(
 
 class TPAttention(Attention):
     _rope_start: int = 0
+    _full_inner_dim: int = 4096
+
+    def _per_head_rms_norm(self, x, norm):
+        """Per-head RMSNorm via fused kernel: normalize each head over head_dim only."""
+        B, N, _ = x.shape
+        flat = x.reshape(B * N * self.num_heads, self.head_dim)
+        normed = mx.fast.rms_norm(flat, weight=None, eps=norm.eps)
+        w = norm.weight.reshape(self.num_heads, self.head_dim)
+        return (normed.reshape(B, N, self.num_heads, self.head_dim) * w).reshape(B, N, -1)
 
     def __call__(self, x, encoder_hidden_states=None, rope_freqs=None,
                  rope_freqs_k=None, attention_mask=None, perturbation_mask=None):
         B, N, _ = x.shape
         kv_input = encoder_hidden_states if encoder_hidden_states is not None else x
 
-        q = self.q_norm(self.to_q(x))
-        k = self.k_norm(self.to_k(kv_input))
+        q = self._per_head_rms_norm(self.to_q(x), self.q_norm)
+        k = self._per_head_rms_norm(self.to_k(kv_input), self.k_norm)
         v = self.to_v(kv_input)
 
         q = q.reshape(B, -1, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -175,6 +186,8 @@ class TPAttention(Attention):
 
 
 # ---- TP Block ----
+
+_VERIFY_BLOCKS = int(os.environ.get("TP_VERIFY", "0"))
 
 class TPBasicAVTransformerBlock(BasicAVTransformerBlock):
     def __call__(self, video_hidden, audio_hidden,
@@ -298,6 +311,7 @@ def make_tp_block_provider(shard_dir: Path, rank: int, config):
         full_h, hd = _HEAD_INFO[name]
         start, _ = _head_range(full_h, hd, rank)
         attn._rope_start = start
+        attn._full_inner_dim = full_h * hd
 
     def provider(idx: int) -> nn.Module:
         path = shard_dir / f"block_{idx:02d}.safetensors"
@@ -387,10 +401,9 @@ class TPModelWrapper(nn.Module):
 # ---- Prepare ----
 
 def _tag(ckpt: Path, loras, frac0: float) -> str:
-    h = hashlib.sha1(f"{ckpt.resolve()}|{frac0}".encode())
+    h = hashlib.sha1(f"{ckpt.name}|{frac0}".encode())
     for p, s in loras:
-        st = Path(p).stat()
-        h.update(f"|{Path(p).resolve()}|{st.st_size}|{s}".encode())
+        h.update(f"|{Path(p).name}|{s}".encode())
     return h.hexdigest()[:12]
 
 
