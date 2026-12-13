@@ -10,7 +10,6 @@ Rank 1: receives inputs via tp.serve, runs the same DiT forward.
 from __future__ import annotations
 
 import argparse
-import gc
 import os
 import sys
 import time
@@ -62,9 +61,12 @@ def _parse_loras(args):
 
 
 def run_rank0(args):
+    import hashlib
+    import subprocess
+
     import tp_ltx23
     from ltx_core_mlx.model.transformer.model import LTXModelConfig
-    from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
+    from ltx_pipelines_mlx.distilled import DistilledPipeline
 
     ckpt = Path(args.ckpt).expanduser()
     loras = _parse_loras(args)
@@ -83,77 +85,119 @@ def run_rank0(args):
     tp_model = tp_ltx23.build_tp_model(r0_dir, rank=0, config=config)
     print(f"[tp] Rank 0 model ready, MLX active: {mx.get_active_memory() / 2**30:.1f} GB", flush=True)
 
-    class _TPPipeline(ICLoraPipeline):
-        """TP-aware pipeline: cached embeddings + TP→streaming handoff for stage 2."""
+    class _TPPipeline(DistilledPipeline):
+        """TP-aware distilled pipeline: cached embeddings, TP stage 1, streaming stage 2."""
 
-        _embed_cache = None  # set by caller: (video_embeds, audio_embeds) or None
-
-        def _fuse_loras(self):
-            pass  # LoRAs already fused into TP shards; stage 2 attaches via BlockLoraSource
+        _tp_loras = []  # (path, strength) for stage 2 BlockLoraSource
 
         def _load_text_encoder(self):
             pass
 
         def _encode_text(self, prompt):
-            assert self._embed_cache is not None, "embeddings must be pre-cached"
-            return self._embed_cache
+            key = hashlib.sha1(prompt.encode()).hexdigest()[:12]
+            p = EMBED_CACHE / f"{key}.safetensors"
+            if not p.exists():
+                raise FileNotFoundError(f"No cached embeddings for hash {key}")
+            cached = mx.load(str(p))
+            return cached["video"], cached["audio"]
 
-        def _reload_clean_transformer(self):
-            wrapper = self.dit
-            if hasattr(wrapper, 'stop_tp'):
-                wrapper.stop_tp()
-                print("[tp] Rank 1 released for stage 2", flush=True)
-            # Free TP inner model RAM
-            wrapper.replace_inner(None)
+        def load(self):
+            self._load_vae_encoder()
+            if self.upsampler is None:
+                self._load_upsampler()
+            self._loaded = True
+
+        def _swap_to_streaming(self):
+            """Replace TP model with streaming model + LoRA for stage 2."""
+            from ltx_core_mlx.model.transformer.model import X0Model
             from ltx_core_mlx.utils.memory import aggressive_cleanup
+
+            if hasattr(self.dit, 'stop_tp'):
+                self.dit.stop_tp()
+                print("[tp] Rank 1 released for stage 2", flush=True)
+            if hasattr(self.dit, 'replace_inner'):
+                self.dit.replace_inner(None)
+            else:
+                self.dit = None
             aggressive_cleanup()
-            # Load clean streaming model
-            transformer_path = self._resolve_safetensors(self.model_dir, "transformer-distilled")
-            if not transformer_path.exists():
-                transformer_path = self.model_dir / "transformer-distilled-1.1.safetensors"
-            clean = self._load_transformer_with_optional_streaming(transformer_path)
-            wrapper.replace_inner(clean)
-            # Attach LoRA sources to streaming wrapper for stage 2
-            if self._lora_paths:
+
+            self.dit = self._load_transformer_with_optional_streaming(
+                self._resolve_distilled_transformer(self.model_dir)
+            )
+
+            if self._tp_loras:
                 from ltx_core_mlx.loader.block_streaming import BlockLoraSource
                 from ltx_core_mlx.loader import (
                     LTXV_LORA_BLOCK_PREFIX,
                     LTXV_LORA_COMFY_RENAMING_MAP,
                 )
-                sources = list(object.__getattribute__(clean, "_lora_sources"))
-                for lora_path, strength in self._lora_paths:
+                sources = list(object.__getattribute__(self.dit, "_lora_sources"))
+                for lora_path, strength in self._tp_loras:
                     sources.append(BlockLoraSource(
                         lora_path,
                         block_prefix=LTXV_LORA_BLOCK_PREFIX,
                         strength=strength,
                         sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
                     ))
-                object.__setattr__(clean, "_lora_sources", sources)
-                print(f"[tp] Stage 2: {len(self._lora_paths)} LoRA(s) attached", flush=True)
+                object.__setattr__(self.dit, "_lora_sources", sources)
+                print(f"[tp] Stage 2: {len(self._tp_loras)} LoRA(s) attached", flush=True)
             print(f"[tp] Streaming model loaded for stage 2", flush=True)
+            return X0Model(self.dit)
+
+        def generate_two_stage(self, prompt, height=480, width=704,
+                               num_frames=97, *, frame_rate, seed=42,
+                               stage1_steps=None, stage2_steps=None, **kw):
+            from ltx_pipelines_mlx._base import resolve_distilled_nag
+
+            nag = resolve_distilled_nag(None, None, type(self).__name__)
+
+            # Stage 1 runs on TP model (LoRA fused into shards)
+            stage1_result, num_frames, height, width = self._stage1(
+                prompt, height, width, num_frames,
+                frame_rate=frame_rate, seed=seed,
+                stage1_steps=stage1_steps,
+                image=kw.get("image"), images=kw.get("images"),
+                prompt_relay=None, generated_keyframes=0,
+                enable_teacache=False,
+                nag=nag,
+            )
+            print(f"[tp] Stage 1 complete", flush=True)
+
+            video_half = self.video_patchifier.unpatchify(
+                stage1_result.video_tokens, stage1_result.latent_dims)
+            video_upscaled = self._upsample_latent(video_half)
+            print(f"[tp] Upscale complete", flush=True)
+
+            # Swap TP model → streaming model + LoRA
+            new_x0 = self._swap_to_streaming()
+            stage1_result.x0_model = new_x0
+
+            video, audio = self._stage2(
+                stage1_result, video_upscaled,
+                num_frames=num_frames, frame_rate=frame_rate,
+                seed=seed, stage2_steps=stage2_steps,
+                extra_conditionings=[],
+            )
+            print(f"[tp] Stage 2 complete", flush=True)
+            return video, audio
 
     pipe = _TPPipeline(
         model_dir=str(MODEL_DIR),
-        lora_paths=loras,  # fused into TP shards for stage 1, attached to streaming for stage 2
         low_memory=True,
         low_ram_streaming=True,
     )
     pipe.dit = tp_model
+    pipe._tp_loras = loras
 
-    import hashlib, subprocess
+    # Pre-encode prompt (positive only — distilled has no CFG)
     embed_key = hashlib.sha1(args.prompt.encode()).hexdigest()[:12]
-    embed_path = EMBED_CACHE / f"{embed_key}.safetensors"
-    if not embed_path.exists():
-        print(f"[tp] No cached embeddings ({embed_key}), encoding with Gemma bf16...", flush=True)
+    if not (EMBED_CACHE / f"{embed_key}.safetensors").exists():
+        print(f"[tp] Encoding prompt with Gemma bf16...", flush=True)
         enc_script = str(ROOT / "encode_tp_gemma.py")
         ret = subprocess.run([sys.executable, enc_script, args.prompt])
         if ret.returncode != 0:
             raise SystemExit(f"[tp] Gemma encoding failed (exit {ret.returncode})")
-        if not embed_path.exists():
-            raise SystemExit(f"[tp] Encoding finished but cache not found: {embed_path}")
-    cached = mx.load(str(embed_path))
-    pipe._embed_cache = (cached["video"], cached["audio"])
-    print(f"[tp] Embeddings from cache ({embed_key})", flush=True)
+    print(f"[tp] Embeddings ready: {embed_key}", flush=True)
 
     print(f"[tp] Pipeline ready", flush=True)
 
@@ -161,22 +205,25 @@ def run_rank0(args):
     print(f"[tp] Generating: {args.frames}f {args.height}x{args.width}, seed={args.seed}", flush=True)
 
     t0 = time.time()
-    pipe.generate_and_save(
+    video_latent, audio_latent = pipe.generate_two_stage(
         prompt=args.prompt,
-        video_conditioning=[],
         height=args.height,
         width=args.width,
         num_frames=args.frames,
         frame_rate=args.fps,
         seed=args.seed,
-        output_path=out_path,
-        keep_lora_stage2=False,  # release TP, reload clean streaming for stage 2
-        skip_stage_2=args.skip_stage2,
     )
+
+    # Decode + save
+    from ltx_core_mlx.utils.memory import aggressive_cleanup
+    if pipe.low_memory:
+        pipe.dit = None
+        pipe.upsampler = None
+        aggressive_cleanup()
+    pipe._load_decoders()
+    pipe._decode_and_save_video(video_latent, audio_latent, out_path, frame_rate=args.fps)
     total = time.time() - t0
 
-    if hasattr(tp_model, 'stop_tp'):
-        tp_model.stop_tp()
     print(f"\n[tp] Done in {total:.1f}s — {out_path}", flush=True)
 
 

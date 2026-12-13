@@ -44,6 +44,18 @@ class GemmaLanguageModel(nn.Module):
         if path is None:
             raise ValueError("model_path must be provided")
 
+        # Patch config if model_type not supported by installed mlx_lm
+        import json
+        from pathlib import Path as _P
+        _cfg_path = _P(path) / "config.json"
+        _MODEL_TYPE_ALIASES = {"gemma4_unified": "gemma4"}
+        if _cfg_path.exists():
+            _cfg = json.loads(_cfg_path.read_text())
+            _mt = _cfg.get("model_type", "")
+            if _mt in _MODEL_TYPE_ALIASES:
+                _cfg["model_type"] = _MODEL_TYPE_ALIASES[_mt]
+                _cfg_path.write_text(json.dumps(_cfg, indent=2))
+
         import mlx_lm.utils as _lm_utils
         _orig_load_weights = nn.Module.load_weights
         nn.Module.load_weights = lambda self_, w, **kw: _orig_load_weights(self_, w, strict=False)

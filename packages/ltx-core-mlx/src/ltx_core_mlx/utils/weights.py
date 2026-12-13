@@ -251,11 +251,7 @@ def _remap_pytorch_key(key: str) -> str:
 
 def is_pytorch_format(raw: dict[str, mx.array]) -> bool:
     """Detect if a safetensors file has PyTorch/Lightricks key format."""
-    for key in raw:
-        if key.startswith("model.diffusion_model."):
-            return True
-        break
-    return False
+    return any(k.startswith("model.diffusion_model.") for k in raw)
 
 
 def remap_pytorch_weights(raw: dict[str, mx.array]) -> dict[str, mx.array]:

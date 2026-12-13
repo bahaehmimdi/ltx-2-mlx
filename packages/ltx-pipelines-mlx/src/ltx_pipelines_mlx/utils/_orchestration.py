@@ -147,7 +147,14 @@ def load_transformer(
         apply_quantization(dit, weights)
         non_block = [(k, v) for k, v in weights.items() if not k.startswith("transformer_blocks.")]
         dit.load_weights(non_block, strict=False)
-        streamer = BlockStreamer(transformer_path, block_prefix="transformer.transformer_blocks.")
+        fused_dir = transformer_path.parent / (transformer_path.stem + "-blocks")
+        if fused_dir.is_dir() and (fused_dir / "block_0.safetensors").exists():
+            block_files = sorted(fused_dir.glob("block_*.safetensors"))
+            print(f"[orchestration] Using block files from {fused_dir} ({len(block_files)} blocks)", flush=True)
+            streamer = BlockStreamer(block_files, block_prefix="transformer.transformer_blocks.")
+            streamer._weight_paths.insert(0, str(transformer_path))
+        else:
+            streamer = BlockStreamer(transformer_path, block_prefix="transformer.transformer_blocks.")
         dit = StreamingLTXModel(dit, streamer)
     else:
         apply_quantization(dit, weights)

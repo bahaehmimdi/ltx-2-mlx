@@ -529,6 +529,15 @@ class BasePipeline:
         assert self._dev_transformer is not None, "_dev_transformer must be set before calling _load_dev_transformer()"
         dev_path = self.model_dir / self._dev_transformer
         if not dev_path.exists():
+            for alt in (
+                "diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors",
+                "transformer-dev.safetensors",
+            ):
+                candidate = self.model_dir / alt
+                if candidate.exists():
+                    dev_path = candidate
+                    break
+        if not dev_path.exists():
             raise FileNotFoundError(
                 f"Dev transformer not found: {dev_path}\n"
                 "This pipeline requires the dev model for CFG guidance.\n"
