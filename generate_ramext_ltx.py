@@ -191,6 +191,10 @@ def main():
     streamer = object.__getattribute__(pipe.dit, "_streamer")
     CKPT_BLOCK_PREFIX = "model.diffusion_model.transformer_blocks."
 
+    # Use fp16 compute for ~19% faster matmuls on M1 Pro
+    pipe.dit.set_compute_dtype(mx.float16)
+    print("[ramext] Compute dtype: float16", flush=True)
+
     import threading
     prefetch_done = threading.Event()
     prefetch_count = [0]
