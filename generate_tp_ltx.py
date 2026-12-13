@@ -88,6 +88,9 @@ def run_rank0(args):
 
         _embed_cache = None  # set by caller: (video_embeds, audio_embeds) or None
 
+        def _fuse_loras(self):
+            pass  # LoRAs already fused into TP shards; stage 2 attaches via BlockLoraSource
+
         def _load_text_encoder(self):
             pass
 
@@ -104,17 +107,34 @@ def run_rank0(args):
             wrapper.replace_inner(None)
             from ltx_core_mlx.utils.memory import aggressive_cleanup
             aggressive_cleanup()
-            # Load clean streaming model (no LoRA)
+            # Load clean streaming model
             transformer_path = self._resolve_safetensors(self.model_dir, "transformer-distilled")
             if not transformer_path.exists():
                 transformer_path = self.model_dir / "transformer-distilled-1.1.safetensors"
             clean = self._load_transformer_with_optional_streaming(transformer_path)
             wrapper.replace_inner(clean)
-            print(f"[tp] Clean streaming model loaded for stage 2", flush=True)
+            # Attach LoRA sources to streaming wrapper for stage 2
+            if self._lora_paths:
+                from ltx_core_mlx.loader.block_streaming import BlockLoraSource
+                from ltx_core_mlx.loader import (
+                    LTXV_LORA_BLOCK_PREFIX,
+                    LTXV_LORA_COMFY_RENAMING_MAP,
+                )
+                sources = list(object.__getattribute__(clean, "_lora_sources"))
+                for lora_path, strength in self._lora_paths:
+                    sources.append(BlockLoraSource(
+                        lora_path,
+                        block_prefix=LTXV_LORA_BLOCK_PREFIX,
+                        strength=strength,
+                        sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
+                    ))
+                object.__setattr__(clean, "_lora_sources", sources)
+                print(f"[tp] Stage 2: {len(self._lora_paths)} LoRA(s) attached", flush=True)
+            print(f"[tp] Streaming model loaded for stage 2", flush=True)
 
     pipe = _TPPipeline(
         model_dir=str(MODEL_DIR),
-        lora_paths=[],  # LoRAs already fused into shards
+        lora_paths=loras,  # fused into TP shards for stage 1, attached to streaming for stage 2
         low_memory=True,
         low_ram_streaming=True,
     )
