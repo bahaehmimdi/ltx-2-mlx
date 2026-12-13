@@ -335,7 +335,6 @@ class VocoderWithBWE(nn.Module):
 
         x = self.act_post(x)
         x = self.conv_post(x)  # (B, T_audio, 2)
-        x = mx.tanh(x)
         return x
 
     def __call__(self, mel: mx.array) -> mx.array:

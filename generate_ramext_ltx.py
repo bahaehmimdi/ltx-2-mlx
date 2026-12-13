@@ -115,6 +115,8 @@ def parse_args():
     ap.add_argument("--no-mila", action="store_true")
     ap.add_argument("--stage1-steps", type=int, default=None)
     ap.add_argument("--stage2-steps", type=int, default=None)
+    ap.add_argument("--bf16", action="store_true", help="Use bfloat16 instead of float16")
+    ap.add_argument("--image", type=str, default=None, help="Reference image for I2V conditioning")
     return ap.parse_args()
 
 
@@ -194,8 +196,9 @@ def main():
     CKPT_BLOCK_PREFIX = "model.diffusion_model.transformer_blocks."
 
     # Use fp16 compute for ~19% faster matmuls on M1 Pro
-    pipe.dit.set_compute_dtype(mx.float16)
-    print("[ramext] Compute dtype: float16", flush=True)
+    compute_dtype = mx.bfloat16 if args.bf16 else mx.float16
+    pipe.dit.set_compute_dtype(compute_dtype)
+    print(f"[ramext] Compute dtype: {compute_dtype}", flush=True)
 
     import threading
     prefetch_done = threading.Event()
@@ -233,6 +236,8 @@ def main():
         gen_kwargs["stage1_steps"] = args.stage1_steps
     if args.stage2_steps is not None:
         gen_kwargs["stage2_steps"] = args.stage2_steps
+    if args.image is not None:
+        gen_kwargs["image"] = str(Path(args.image).expanduser())
     video, audio = pipe.generate_two_stage(**gen_kwargs)
 
     # Decode + save

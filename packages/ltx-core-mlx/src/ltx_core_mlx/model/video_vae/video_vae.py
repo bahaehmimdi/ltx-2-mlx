@@ -403,7 +403,7 @@ def build_ffmpeg_command(
         # audio waveform, no truncation). Reconstructed audio can be slightly
         # shorter than the video, and -shortest would truncate tail frames on
         # extend/retake.
-        cmd.extend(["-i", audio_path, "-c:a", "aac"])
+        cmd.extend(["-i", audio_path, "-af", "loudnorm=I=-14:LRA=11:TP=-1", "-c:a", "aac"])
     cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", output_path])
     return cmd
 

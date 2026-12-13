@@ -40,4 +40,10 @@ class FeedForward(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         if self.compute_dtype is not None:
             x = x.astype(self.compute_dtype)
-        return self.proj_out(nn.gelu_approx(self.proj_in(x)))
+        h = self.proj_in(x)
+        # GELU tanh approx overflows fp16 for |h| > ~11; compute in bf16.
+        if self.compute_dtype == mx.float16:
+            h = nn.gelu_approx(h.astype(mx.bfloat16)).astype(mx.float16)
+        else:
+            h = nn.gelu_approx(h)
+        return self.proj_out(h)
