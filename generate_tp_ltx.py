@@ -82,15 +82,37 @@ def run_rank0(args):
     tp_model = tp_ltx23.build_tp_model(r0_dir, rank=0, config=config)
     print(f"[tp] Rank 0 model ready, MLX active: {mx.get_active_memory() / 2**30:.1f} GB", flush=True)
 
-    # Load pipeline for text encoder, VAE, scheduler — but skip transformer loading
-    # by setting low_memory and replacing dit afterward
-    pipe = ICLoraPipeline(
+    class _TPPipeline(ICLoraPipeline):
+        """Subclass that stops TP rank 1 before reloading clean transformer for stage 2.
+
+        Instead of replacing self.dit (which would leave x0_model pointing at the
+        old TP wrapper), we stop the TP ring and swap the wrapper's inner model to
+        a clean streaming transformer. x0_model still points at the same wrapper,
+        which now forwards directly (no TP send).
+        """
+        def _reload_clean_transformer(self):
+            wrapper = self.dit
+            if hasattr(wrapper, 'stop_tp'):
+                wrapper.stop_tp()
+                print("[tp] Rank 1 released for stage 2", flush=True)
+            # Free TP inner model RAM
+            wrapper.replace_inner(None)
+            from ltx_core_mlx.utils.memory import aggressive_cleanup
+            aggressive_cleanup()
+            # Load clean streaming model (no LoRA)
+            transformer_path = self._resolve_safetensors(self.model_dir, "transformer-distilled")
+            if not transformer_path.exists():
+                transformer_path = self.model_dir / "transformer-distilled-1.1.safetensors"
+            clean = self._load_transformer_with_optional_streaming(transformer_path)
+            wrapper.replace_inner(clean)
+            print(f"[tp] Clean streaming model loaded for stage 2", flush=True)
+
+    pipe = _TPPipeline(
         model_dir=str(MODEL_DIR),
         lora_paths=[],  # LoRAs already fused into shards
         low_memory=True,
         low_ram_streaming=True,
     )
-    # Replace pipeline's transformer with our TP model
     pipe.dit = tp_model
     print(f"[tp] Pipeline ready", flush=True)
 
@@ -107,12 +129,13 @@ def run_rank0(args):
         frame_rate=args.fps,
         seed=args.seed,
         output_path=out_path,
-        keep_lora_stage2=True,  # LoRA already fused into shards
+        keep_lora_stage2=False,  # release TP, reload clean streaming for stage 2
         skip_stage_2=args.skip_stage2,
     )
     total = time.time() - t0
 
-    tp.stop()
+    if hasattr(tp_model, 'stop_tp'):
+        tp_model.stop_tp()
     print(f"\n[tp] Done in {total:.1f}s — {out_path}", flush=True)
 
 

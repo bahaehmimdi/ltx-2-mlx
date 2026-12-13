@@ -345,14 +345,23 @@ def unpack_model_inputs(meta, arrays):
 
 
 class TPModelWrapper(nn.Module):
-    """Drop-in wrapper for LTXModel that sends inputs to rank 1 and uses TP block provider."""
+    """Drop-in wrapper for LTXModel that sends inputs to rank 1 and uses TP block provider.
+
+    After stop_tp() + replace_inner(new_model), __call__ forwards directly to
+    the new model (no TP send, no TP block_provider), so x0_model references
+    that still point here transparently switch to the clean model.
+    """
 
     def __init__(self, model, block_provider):
         super().__init__()
         self.inner = model
         object.__setattr__(self, "_tp_bp", block_provider)
+        object.__setattr__(self, "_lora_sources", [])
+        object.__setattr__(self, "_tp_stopped", False)
 
     def __call__(self, *args, **kwargs):
+        if object.__getattribute__(self, "_tp_stopped"):
+            return self.inner(*args, **kwargs)
         if tp.rank() == 0:
             meta, arrays = pack_model_inputs(kwargs)
             tp.send("step", meta, arrays)
@@ -364,6 +373,15 @@ class TPModelWrapper(nn.Module):
             return super().__getattr__(name)
         except AttributeError:
             return getattr(super().__getattr__("inner"), name)
+
+    def stop_tp(self):
+        if not object.__getattribute__(self, "_tp_stopped"):
+            object.__setattr__(self, "_tp_stopped", True)
+            tp.stop()
+
+    def replace_inner(self, new_model):
+        """Swap the underlying model (used after TP stop to switch to clean streaming)."""
+        self.inner = new_model
 
 
 # ---- Prepare ----
