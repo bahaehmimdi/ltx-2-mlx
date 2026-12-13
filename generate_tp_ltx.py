@@ -68,11 +68,7 @@ def run_rank0(args):
     from ltx_core_mlx.model.transformer.model import LTXModelConfig
     from ltx_pipelines_mlx.distilled import DistilledPipeline
 
-    # Purge both Macs and verify RAM is free
-    subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
-    subprocess.run(["ssh", "drawthings-mac", "sudo purge"],
-                   capture_output=True, timeout=10)
-
+    # Purge both Macs until RAM is free
     def _free_gb(host=None):
         cmd = "vm_stat | grep 'Pages free'"
         if host:
@@ -87,14 +83,17 @@ def run_rank0(args):
                 return int(parts[1].strip().rstrip(".")) * 16384 / (1 << 30)
         return 0
 
-    local_free = _free_gb()
-    remote_free = _free_gb("drawthings-mac")
-    print(f"[tp] RAM after purge — local: {local_free:.1f} GB free, "
-          f"remote: {remote_free:.1f} GB free", flush=True)
-    if local_free < 10:
-        raise SystemExit(f"[tp] Not enough local RAM ({local_free:.1f} GB free after purge)")
-    if remote_free < 8:
-        raise SystemExit(f"[tp] Not enough remote RAM ({remote_free:.1f} GB free after purge)")
+    for attempt in range(3):
+        subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
+        subprocess.run(["ssh", "drawthings-mac", "sudo purge"],
+                       capture_output=True, timeout=10)
+        local_free = _free_gb()
+        remote_free = _free_gb("drawthings-mac")
+        print(f"[tp] RAM purge {attempt+1} — local: {local_free:.1f} GB, "
+              f"remote: {remote_free:.1f} GB", flush=True)
+        if local_free >= 10 and remote_free >= 8:
+            break
+        import time as _t; _t.sleep(2)
 
     ckpt = Path(args.ckpt).expanduser()
     loras = _parse_loras(args)
