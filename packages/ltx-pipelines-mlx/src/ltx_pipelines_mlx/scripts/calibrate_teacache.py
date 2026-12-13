@@ -74,6 +74,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--width", type=int, default=704)
     p.add_argument("--num-frames", type=int, default=97)
+    p.add_argument("--frame-rate", type=float, default=24.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--cfg-scale", type=float, default=3.0)
     p.add_argument("--stg-scale", type=float, default=0.0)
@@ -120,15 +121,16 @@ def main() -> int:
         print(f"[{i + 1}/{len(prompts)}] {prompt[:80]}…")
         calibrator.reset_for_next_prompt()
 
-        # tap fires on each stage 1 step's conditioned pass via
-        # guided_denoise_loop. Stage 2 uses denoise_loop (no tap),
-        # so its 3 steps don't contribute deltas — the calibrator only
-        # observes stage 1.
+        # tap fires on each stage 1 step's conditioned pass (guided_denoise_loop,
+        # or res2s_denoise_loop with --hq). Stage 2 is never given the tap
+        # (denoise_loop, or res2s_denoise_loop with --hq since #175), so its
+        # steps don't contribute deltas: the calibrator only observes stage 1.
         pipeline.generate_two_stage(
             prompt=prompt,
             height=args.height,
             width=args.width,
             num_frames=args.num_frames,
+            frame_rate=args.frame_rate,
             seed=args.seed + i,
             stage1_steps=args.num_steps,
             stage2_steps=3,

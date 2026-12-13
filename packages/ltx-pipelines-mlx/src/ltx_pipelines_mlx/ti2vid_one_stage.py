@@ -26,13 +26,19 @@ Trade-offs vs the other generate variants:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import mlx.core as mx
 
 from ltx_core_mlx.components.guiders import (
     MultiModalGuiderParams,
     create_multimodal_guider_factory,
 )
-from ltx_core_mlx.components.patchifiers import compute_video_latent_shape
+from ltx_core_mlx.components.patchifiers import (
+    compute_video_latent_shape,
+    snap_output_dimensions,
+)
+from ltx_core_mlx.conditioning.types.keyframe_slots import extract_generated_keyframes
 from ltx_core_mlx.model.transformer.model import X0Model
 from ltx_core_mlx.utils.memory import aggressive_cleanup
 from ltx_core_mlx.utils.positions import (
@@ -40,11 +46,13 @@ from ltx_core_mlx.utils.positions import (
     compute_audio_token_count,
     compute_video_positions,
 )
+from ltx_pipelines_mlx.utils.helpers import generated_keyframe_conditionings
 
 from .scheduler import ltx2_schedule
 from .ti2vid_two_stages import DEFAULT_CFG_SCALE, TI2VidTwoStagesPipeline
 from .utils.helpers import create_noised_state
 from .utils.samplers import guided_denoise_loop
+from .utils.types import DEFAULT_AUTO_DURATION, AutoDuration
 
 _materialize = getattr(mx, "eval")  # noqa: B009 -- security hook flags mx.eval pattern
 
@@ -105,7 +113,7 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         prompt: str,
         height: int = 480,
         width: int = 704,
-        num_frames: int = 97,
+        num_frames: int | AutoDuration = DEFAULT_AUTO_DURATION,
         *,
         frame_rate: float,
         seed: int = 42,
@@ -114,6 +122,9 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         stg_scale: float = 1.0,
         image: str | None = None,
         images=None,
+        prompt_relay=None,
+        negative_prompt: str | None = None,
+        generated_keyframes: int | Sequence[int] = 0,
         video_guider_params: MultiModalGuiderParams | None = None,
         audio_guider_params: MultiModalGuiderParams | None = None,
         tap: callable | None = None,
@@ -124,7 +135,12 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
             prompt: Text prompt.
             height: Target video height (must be divisible by 32).
             width: Target video width (must be divisible by 32).
-            num_frames: Number of frames (must satisfy ``(F-1) % 8 == 0``).
+            num_frames: Number of frames (must satisfy ``(F-1) % 8 == 0``), or
+                an :class:`AutoDuration` request to predict it from the prompt
+                (requires a DurationHead-equipped checkpoint).
+            generated_keyframes: ``0`` (off), an ``int`` for that many evenly spaced interior
+                generated keyframe slots, or explicit pixel-frame indices. Stage 1 only;
+                requires a pack with ``use_keyframes_abs_pos_embedding`` (LTX 2.5).
             seed: Random seed.
             num_steps: Denoising steps (default: 30).
             cfg_scale: CFG guidance scale (default: 3.0).
@@ -132,6 +148,10 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
             image: Optional reference image for I2V (legacy single-anchor).
             images: Optional list of :class:`ImageConditioningInput` for
                 multi-anchor I2V (matches upstream ``combined_image_conditionings``).
+            negative_prompt: Negative prompt for CFG. ``None`` (default) uses
+                ``DEFAULT_NEGATIVE_PROMPT``; any string (including ``""``) is
+                encoded verbatim. Always a single global prompt, even with
+                Prompt Relay.
             video_guider_params: Optional full guider params for video.
             audio_guider_params: Optional full guider params for audio.
             tap: Optional per-step instrumentation hook.
@@ -139,8 +159,23 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         Returns:
             Tuple of (video_latent, audio_latent) at target resolution.
         """
-        # --- Text encoding (positive + negative for CFG) ---
-        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(prompt)
+        self._require_num_frames_source(num_frames)
+        self._require_generated_keyframes_support(generated_keyframes)
+
+        # --- Text encoding (positive + negative for CFG; Prompt Relay encodes the
+        # combined prompt on the positive side) ---
+        encode_prompt, relay_token_ranges = self._prompt_relay_setup(prompt, prompt_relay)
+        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(
+            encode_prompt, negative_prompt
+        )
+        num_frames = self._resolve_num_frames(
+            num_frames, video_encoding=video_embeds, audio_encoding=audio_embeds, frame_rate=frame_rate
+        )
+        num_text_tokens = video_embeds.shape[1]
+        relay_mask = self._prompt_relay_mask_builder(prompt_relay, relay_token_ranges, num_text_tokens)
+        relay_audio_mask = self._prompt_relay_audio_mask_builder(
+            prompt_relay, relay_token_ranges, num_text_tokens, default_audio_strength=0.0
+        )
 
         # --- Load dev DiT + VAE encoder ---
         self.load()
@@ -148,6 +183,8 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         assert self.vae_encoder is not None
 
         # --- Single stage at full target resolution ---
+        # Snap to the single-stage grid (multiples of 32) and report if it changed.
+        height, width = snap_output_dimensions(height, width, two_stage=False)
         F, H, W = compute_video_latent_shape(num_frames, height, width)
         video_shape = (1, F * H * W, 128)
         audio_T = compute_audio_token_count(num_frames, frame_rate=frame_rate)
@@ -159,13 +196,16 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         # I2V conditioning at target resolution. ``images`` is the upstream-iso
         # multi-anchor list; ``image`` is the legacy single-image shorthand.
         from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-        from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+        from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
         enc_h = H * 32
         enc_w = W * 32
         resolved_images = list(images) if images else []
         if image is not None and not resolved_images:
-            resolved_images = [ImageConditioningInput(path=image, frame_idx=0, strength=1.0)]
+            resolved_images = [ImageConditioningInput.at(image, 0, 1.0)]
+        resolved_images = resolve_frame_indices(resolved_images, num_frames)
+        # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+        resolved_images = self.image_conditioner.resolve_crf(resolved_images)
         conditionings: list = []
         if resolved_images:
             conditionings = combined_image_conditionings(
@@ -177,6 +217,10 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
                 frame_rate=frame_rate,
                 model_dir=self.model_dir,
             )
+        conditionings = [
+            *conditionings,
+            *generated_keyframe_conditionings(generated_keyframes, num_frames, frame_rate=frame_rate),
+        ]
 
         video_state = create_noised_state(
             base_shape=video_shape,
@@ -247,12 +291,18 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
             video_guider_factory=video_factory,
             audio_guider_factory=audio_factory,
             sigmas=sigmas,
+            video_cross_attention_mask=relay_mask(F, H, W, video_state.latent.shape[1]),
+            audio_cross_attention_mask=relay_audio_mask(F, audio_state),
             tap=tap,
+            on_step=self._stepwise_hook(F, H, W),
         )
         if self.low_memory:
             aggressive_cleanup()
 
-        # Strip appended keyframe tokens (multi-anchor with frame_idx>0).
+        # Strip appended keyframe tokens (guide-bound images, generated keyframe slots).
+        self.generated_keyframes = extract_generated_keyframes(
+            output.video_latent, video_state.generated_keyframe_layout, self.video_patchifier, (H, W)
+        )
         gen_tokens = output.video_latent[:, : F * H * W, :]
         video_latent = self.video_patchifier.unpatchify(gen_tokens, (F, H, W))
         audio_latent = self.audio_patchifier.unpatchify(output.audio_latent)
@@ -265,7 +315,7 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         output_path: str,
         height: int = 480,
         width: int = 704,
-        num_frames: int = 97,
+        num_frames: int | AutoDuration = DEFAULT_AUTO_DURATION,
         *,
         frame_rate: float,
         seed: int = 42,
@@ -274,6 +324,9 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
         stg_scale: float = 1.0,
         image: str | None = None,
         images=None,
+        prompt_relay=None,
+        negative_prompt: str | None = None,
+        generated_keyframes: int | Sequence[int] = 0,
         video_guider_params: MultiModalGuiderParams | None = None,
         audio_guider_params: MultiModalGuiderParams | None = None,
         **_unused_kwargs,
@@ -296,6 +349,9 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
             stg_scale=stg_scale,
             image=image,
             images=images,
+            prompt_relay=prompt_relay,
+            negative_prompt=negative_prompt,
+            generated_keyframes=generated_keyframes,
             video_guider_params=video_guider_params,
             audio_guider_params=audio_guider_params,
         )
@@ -310,7 +366,7 @@ class TI2VidOneStagePipeline(TI2VidTwoStagesPipeline):
 
         self._load_decoders()
 
-        result = self._decode_and_save_video(video_latent, audio_latent, output_path, frame_rate=frame_rate)
+        result = self._decode_and_save_video(video_latent, audio_latent, output_path, frame_rate=frame_rate, seed=seed)
 
         if self.low_memory:
             self.vae_decoder = None

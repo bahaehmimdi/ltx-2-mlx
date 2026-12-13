@@ -28,6 +28,7 @@ def pipeline_stub():
     class _Stub:
         verbose = False
         low_ram_streaming = False
+        lora_mode = "fused"  # parsed from LTX2_LORA_MODE by BasePipeline.__init__
 
         def _fuse_pending_loras(self, weights, pending):
             # Spy: record the call, return a tagged dict so we can assert
@@ -65,6 +66,7 @@ def test_pending_loras_takes_fusion_path(pipeline_stub):
         patch("ltx_pipelines_mlx._base.apply_quantization") as apply_q,
         patch("ltx_pipelines_mlx._base.LTXModel") as LTXModel_cls,
         patch("ltx_pipelines_mlx._base.aggressive_cleanup"),
+        patch("ltx_pipelines_mlx._base.validate_config_matches_weights"),
         patch("ltx_pipelines_mlx.utils._orchestration.load_transformer") as orch_load,
     ):
         dit_instance = MagicMock(name="dit")
@@ -112,6 +114,7 @@ def test_pending_loras_with_streaming_attaches_lora_sources(pipeline_stub):
         block_prefix=LTXV_LORA_BLOCK_PREFIX,
         strength=1.0,
         sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
+        fuse=True,  # LTX2_LORA_MODE unset: fused at bind (#192: unfused streams fuse=False)
     )
     assert result is mock_model
     attached = object.__getattribute__(mock_model, "_lora_sources")
@@ -157,6 +160,7 @@ def test_pending_loras_with_streaming_multi_lora(pipeline_stub, loras):
             block_prefix=LTXV_LORA_BLOCK_PREFIX,
             strength=strength,
             sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
+            fuse=True,
         )
     attached = object.__getattribute__(mock_model, "_lora_sources")
     assert set(mock_sources).issubset(set(attached))

@@ -10,21 +10,27 @@ Two goldens (see `config.py`):
 | ID            | Pipeline                | Covers                                |
 |---------------|-------------------------|----------------------------------------|
 | `g1_two_stage`| `generate --two-stage`  | DiT, VAE, Vocoder, BWE, Euler+CFG     |
-| `g2_hq`       | `generate --hq`         | + res_2s sampler                       |
+| `g2_hq`       | `generate --two-stages-hq` | + res_2s sampler                    |
 
 Heavy artifacts (`.mp4`, `.wav`) are gitignored. Only `manifest.json`
 (stats per tag) is committed.
 
 A `g3b_hedgehog` golden runs the previously-validated hedgehog
 keyframe config (seed 712577398, default 480x704, dev model + CFG).
-It is **not** a regression check in the strict sense: the keyframe
-pipeline currently produces a hold-cut-decay pattern (frames stick on
-keyframe1 for ~80% of the timeline, jump, then collapse onto keyframe2
-over the last few frames) instead of smooth interpolation. Fix 2
-(`num_pixel_frames`) was applied and the pattern persists with only a
-~5% reduction in cut amplitude — confirming the regression is not
-localised to keyframe RoPE positions. `g3b_hedgehog` is kept so that
-future investigation has a frozen reference of the broken state.
+It is **not** a regression check in the strict sense: the `keyframe`
+pipeline it was captured with (`post_fix_2_kf`) produced a hold-cut-decay
+pattern (frames stick on keyframe1 for ~80% of the timeline, jump, then
+collapse onto keyframe2 over the last few frames) instead of smooth
+interpolation. Fix 2 (`num_pixel_frames`) was applied and the pattern
+persisted with only a ~5% reduction in cut amplitude — confirming the
+regression was not localised to keyframe RoPE positions. The `keyframe`
+command has since been removed (upstream v1.5.0); `g3b_hedgehog` now runs
+its replacement, `generate --two-stage` with both images bound as guides
+and `--refine-audio`. Compare against the `v0_18_0` tag (captured on that
+release); the older tags come from the `keyframe` command. The replacement
+holds the first image for 25 frames and cuts to the second at frame 25
+(the model's behaviour on these two unrelated images, not a smooth
+interpolation).
 
 ## Per-fix workflow
 

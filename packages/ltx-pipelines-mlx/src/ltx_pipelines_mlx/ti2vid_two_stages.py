@@ -11,6 +11,8 @@ Ported from ltx-pipelines/src/ltx_pipelines/ti2vid_two_stages.py
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Sequence
 from pathlib import Path
 
 import mlx.core as mx
@@ -20,7 +22,12 @@ from ltx_core_mlx.components.guiders import (
     MultiModalGuiderParams,
     create_multimodal_guider_factory,
 )
-from ltx_core_mlx.components.patchifiers import compute_video_latent_shape
+from ltx_core_mlx.components.patchifiers import (
+    compute_video_latent_shape,
+    snap_output_dimensions,
+)
+from ltx_core_mlx.conditioning.types.keyframe_slots import extract_generated_keyframes
+from ltx_core_mlx.guidance.nag import NAGConfig
 from ltx_core_mlx.loader.fuse_loras import apply_loras
 from ltx_core_mlx.loader.primitives import LoraStateDictWithStrength, StateDict
 from ltx_core_mlx.loader.sd_ops import LTXV_LORA_COMFY_RENAMING_MAP
@@ -28,11 +35,16 @@ from ltx_core_mlx.model.transformer.model import LTXModel, X0Model
 from ltx_core_mlx.model.upsampler import LatentUpsampler
 from ltx_core_mlx.utils.memory import aggressive_cleanup
 from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_token_count, compute_video_positions
-from ltx_core_mlx.utils.weights import load_split_safetensors
 from ltx_pipelines_mlx._base import BasePipeline
-from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule
-from ltx_pipelines_mlx.utils.helpers import create_noised_state
+from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule, shorten_schedule
+from ltx_pipelines_mlx.utils.generation import is_ltx25_pack
+from ltx_pipelines_mlx.utils.helpers import (
+    create_noised_state,
+    generated_keyframe_conditionings,
+    has_generated_keyframes,
+)
 from ltx_pipelines_mlx.utils.samplers import denoise_loop, guided_denoise_loop
+from ltx_pipelines_mlx.utils.types import DEFAULT_AUTO_DURATION, AutoDuration
 
 # Reference defaults
 DEFAULT_CFG_SCALE = 3.0
@@ -95,15 +107,19 @@ class TI2VidTwoStagesPipeline(BasePipeline):
     Stage 1: Dev model + CFG guidance at half resolution (Euler sampler).
     Stage 2: Dev + distilled LoRA fused, simple denoising at full resolution.
 
-    Requires ``dev_transformer`` and ``distilled_lora`` — the two-stage pipeline
-    needs the dev model for quality generation at half resolution with CFG.
+    Needs the dev model for quality generation at half resolution with CFG;
+    the distilled LoRA is auto-resolved from the pack when not given
+    explicitly (see ``distilled_lora`` below).
 
     Args:
         model_dir: Path to model weights or HuggingFace repo ID.
         gemma_model_id: Gemma model for text encoding.
         low_memory: Aggressive memory management.
         dev_transformer: Dev transformer filename (e.g. ``transformer-dev.safetensors``).
-        distilled_lora: Distilled LoRA filename for Stage 2.
+        distilled_lora: Distilled LoRA filename for Stage 2. When ``None`` (default),
+            auto-resolved based on pack version:
+            ``ltx-2.5-22b-distilled-lora-450-bf16.safetensors`` for LTX-2.5 packs,
+            ``ltx-2.3-22b-distilled-lora-384.safetensors`` for LTX-2.3 packs.
         distilled_lora_strength: LoRA fusion strength (default 1.0).
     """
 
@@ -114,10 +130,26 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         low_memory: bool = True,
         low_ram_streaming: bool = False,
         dev_transformer: str = "transformer-dev.safetensors",
-        distilled_lora: str = "ltx-2.3-22b-distilled-lora-384.safetensors",
+        distilled_lora: str | None = None,
         distilled_lora_strength: float = 1.0,
         tile_count=None,
-    ):
+    ) -> None:
+        """Initialize the two-stage pipeline.
+
+        Args:
+            model_dir: Path to model weights or HuggingFace repo ID.
+            gemma_model_id: Gemma model for text encoding.
+            low_memory: Aggressive memory management.
+            low_ram_streaming: Stream transformer blocks from disk.
+            dev_transformer: Dev transformer filename.
+            distilled_lora: Distilled LoRA filename for Stage 2. When ``None``
+                (default), auto-resolved based on pack version:
+                ``ltx-2.5-22b-distilled-lora-450-bf16.safetensors`` for LTX-2.5
+                packs, ``ltx-2.3-22b-distilled-lora-384.safetensors`` for
+                LTX-2.3 packs.
+            distilled_lora_strength: LoRA fusion strength (default 1.0).
+            tile_count: Optional tiling configuration.
+        """
         super().__init__(
             model_dir,
             gemma_model_id=gemma_model_id,
@@ -125,6 +157,13 @@ class TI2VidTwoStagesPipeline(BasePipeline):
             low_ram_streaming=low_ram_streaming,
         )
         self._dev_transformer = dev_transformer
+        self._is_25 = is_ltx25_pack(self.model_dir)
+        if distilled_lora is None:
+            distilled_lora = (
+                "ltx-2.5-22b-distilled-lora-450-bf16.safetensors"
+                if self._is_25
+                else "ltx-2.3-22b-distilled-lora-384.safetensors"
+            )
         self._distilled_lora = distilled_lora
         self._distilled_lora_strength = distilled_lora_strength
         self._tile_count = tile_count
@@ -137,6 +176,13 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         materialize the full transformer (defeating streaming). Instead
         we swap to the pre-fused ``transformer-distilled.safetensors``
         produced by mlx-forge — equivalent at default LoRA strength.
+
+        Always fused, also with ``LTX2_LORA_MODE=unfused``: the distilled LoRA has
+        rank 384 (2.3) / 450 (2.5) on every block linear (plus, on 2.5, the AdaLN
+        and projection layers), so as adapters it would stay resident and add work
+        to every stage-2 forward. LoRAs already attached as adapters (``--lora``
+        under ``unfused``) keep the weight names, so this fusion still reaches the
+        layers they wrap.
         """
         if self.low_ram_streaming:
             self._swap_to_distilled_streamer()
@@ -164,7 +210,13 @@ class TI2VidTwoStagesPipeline(BasePipeline):
 
         fused = apply_loras(model_sd, [lora_with_strength])
         dit.load_weights(list(fused.sd.items()))
+        # Drop every reference to the pre-fusion weights and the LoRA before the recast below
+        # evaluates the fused graph block by block, so each block's originals are freed as it goes.
+        del fused, model_sd, flat_model, flat_params, lora_sd, lora_with_strength, lora_remapped, lora_raw
         aggressive_cleanup()
+        # Fused scales keep their pre-fusion dtype (#186); re-apply the compute dtype anyway as a
+        # safety net so stage 2 can never run float32 scales.
+        self._recast_after_inplace_fusion(dit)
 
     def _swap_to_distilled_streamer(self) -> None:
         """Switch the streamer to a distilled-LoRA-fused dev model.
@@ -175,8 +227,10 @@ class TI2VidTwoStagesPipeline(BasePipeline):
 
         - **strength == 1.0**: swap to the pre-fused
           ``transformer-distilled.safetensors`` (mlx-forge produces it
-          at LoRA strength 1.0). Cheaper — just opens a different
-          mmap'd file, no per-block fusion at bind time.
+          at LoRA strength 1.0): its blocks are streamed and its
+          resident (non-block) weights replace the dev ones. Cheaper —
+          just opens a different mmap'd file, no per-block fusion at
+          bind time.
 
         - **strength != 1.0**: keep streaming the dev model and
           attach a ``BlockLoraSource`` to the wrapper. Each bind() now
@@ -200,10 +254,9 @@ class TI2VidTwoStagesPipeline(BasePipeline):
                     "low_ram_streaming for two-stage at LoRA strength 1.0 requires "
                     "the distilled file. Use: --model dgrauet/ltx-2.3-mlx-q8"
                 )
-            new_streamer = BlockStreamer(distilled_path, block_prefix="transformer.transformer_blocks.")
-            old_streamer = object.__getattribute__(self.dit, "_streamer")
-            object.__setattr__(self.dit, "_streamer", new_streamer)
-            old_streamer.close()
+            # The distilled checkpoint differs outside the blocks too (AdaLN, projections):
+            # swap the resident weights with the streamed ones.
+            self.dit.swap_checkpoint(BlockStreamer(distilled_path, block_prefix="transformer.transformer_blocks."))
             aggressive_cleanup()
             return
 
@@ -226,61 +279,28 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         object.__setattr__(self.dit, "_lora_sources", existing)
         aggressive_cleanup()
 
-    def _load_upsampler(self) -> None:
-        """Load the spatial upsampler from config and weights.
+    def _make_stage1_teacache(
+        self, enable_teacache: bool, stage1_steps: int, teacache_thresh: float | None
+    ) -> TeaCacheController | None:
+        """Build a fresh stage-1 TeaCacheController, or ``None`` when TeaCache is off.
 
-        Raises:
-            FileNotFoundError: when no upsampler weights file is present in the
-                model dir. Stage 2 upscales the latent through this module
-                unconditionally; with a randomly-initialised ``LatentUpsampler``
-                the output decodes into a periodic pixel-shuffle grid ("mosaic")
-                with no other error. A missing file must therefore fail loud
-                rather than silently degrade.
+        Uses the coefficients calibrated on the Euler sampler (``guided_denoise_loop``);
+        the HQ pipeline overrides this with its res_2s calibration. Callers run
+        :meth:`_check_teacache_supported` up front, before any model load.
+
+        Args:
+            enable_teacache: Whether TeaCache was requested.
+            stage1_steps: Number of stage-1 denoising steps.
+            teacache_thresh: Optional ``rel_l1_thresh`` override.
+
+        Returns:
+            A reset controller, or ``None`` when ``enable_teacache`` is False.
         """
-        import json
-
-        # Try new v1.1+ naming, then old naming, then the LTX-2.5 split-layout
-        # names (``spatial_upscaler_x2.safetensors``, ``ltx-2.5-*.safetensors``).
-        weights_path = self.model_dir / "spatial_upscaler_x2_v1_1.safetensors"
-        for stem in [
-            "ltx-2.3-spatial-upscaler-x2",
-            "spatial_upscaler_x2_v1_1",
-            "spatial_upscaler_x2",
-            "ltx-2.5-spatial-upscaler-x2",
-            "ltx-2.5-latent-spatial-upscaler-x2",
-        ]:
-            resolved = self._resolve_safetensors(self.model_dir, stem)
-            if resolved.exists():
-                weights_path = resolved
-                break
-
-        if not weights_path.exists():
-            raise FileNotFoundError(
-                f"Spatial upsampler weights not found in {self.model_dir} "
-                "(looked for spatial_upscaler_x2_v1_1.safetensors, "
-                "ltx-2.3-spatial-upscaler-x2*.safetensors and the LTX-2.5 "
-                "spatial_upscaler_x2.safetensors). The two-stage and "
-                "distilled pipelines require it for stage-2 upscaling; without "
-                "it the latent is upscaled by an untrained module and the "
-                "output degrades into a periodic 'mosaic' grid. Download it, "
-                "e.g.: hf download dgrauet/ltx-2.3-mlx-q8 "
-                f"spatial_upscaler_x2_v1_1.safetensors --local-dir {self.model_dir}"
-            )
-
-        config_path = self.model_dir / f"{weights_path.stem}_config.json"
-        if config_path.exists():
-            config = json.loads(config_path.read_text()).get("config", {})
-            self.upsampler = LatentUpsampler.from_config(config)
-        else:
-            self.upsampler = LatentUpsampler()
-
-        raw = load_split_safetensors(weights_path)
-        # Old format keys are prefixed with the stem; new format uses bare keys.
-        stem_prefix = weights_path.stem + "."
-        if raw and all(k.startswith(stem_prefix) for k in raw):
-            raw = {k[len(stem_prefix) :]: v for k, v in raw.items()}
-        self.upsampler.load_weights(list(raw.items()))
-        aggressive_cleanup()
+        if not enable_teacache:
+            return None
+        controller = _build_teacache_controller(stage1_steps, teacache_thresh)
+        controller.reset()
+        return controller
 
     def load(self) -> None:
         """Load DiT + VAE encoder + upsampler (skip decoders for memory).
@@ -314,7 +334,7 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         prompt: str,
         height: int = 480,
         width: int = 704,
-        num_frames: int = 97,
+        num_frames: int | AutoDuration = DEFAULT_AUTO_DURATION,
         *,
         frame_rate: float,
         seed: int = 42,
@@ -324,11 +344,15 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         stg_scale: float = 1.0,
         image: str | None = None,
         images=None,
+        prompt_relay=None,
+        negative_prompt: str | None = None,
+        generated_keyframes: int | Sequence[int] = 0,
         video_guider_params: MultiModalGuiderParams | None = None,
         audio_guider_params: MultiModalGuiderParams | None = None,
         enable_teacache: bool = False,
         teacache_thresh: float | None = None,
         tap: callable | None = None,
+        refine_audio: bool = False,
     ) -> tuple[mx.array, mx.array]:
         """Generate video using two-stage pipeline.
 
@@ -336,13 +360,22 @@ class TI2VidTwoStagesPipeline(BasePipeline):
             prompt: Text prompt.
             height: Final video height.
             width: Final video width.
-            num_frames: Number of frames.
+            num_frames: Number of frames, or an :class:`AutoDuration` request to
+                predict it from the prompt (requires a DurationHead-equipped
+                checkpoint; see :meth:`_base.BasePipeline._require_num_frames_source`).
+            generated_keyframes: ``0`` (off), an ``int`` for that many evenly spaced interior
+                generated keyframe slots, or explicit pixel-frame indices. Stage 1 only;
+                requires a pack with ``use_keyframes_abs_pos_embedding`` (LTX 2.5).
             seed: Random seed.
             stage1_steps: Denoising steps for stage 1 (default: 20).
             stage2_steps: Denoising steps for stage 2.
             cfg_scale: CFG guidance scale for stage 1 (default: 3.0).
             stg_scale: STG guidance scale for stage 1 (default: 1.0, upstream LTX_2_3_PARAMS).
             image: Optional reference image for I2V conditioning.
+            negative_prompt: Negative prompt for CFG. ``None`` (default) uses
+                ``DEFAULT_NEGATIVE_PROMPT``; any string (including ``""``) is
+                encoded verbatim. Always a single global prompt, even with
+                Prompt Relay.
             video_guider_params: Optional full guider params for video.
             audio_guider_params: Optional full guider params for audio.
             enable_teacache: When True, instantiate a TeaCacheController
@@ -354,12 +387,32 @@ class TI2VidTwoStagesPipeline(BasePipeline):
                 lossier. Ignored when ``enable_teacache=False``.
             tap: Optional per-step instrumentation hook forwarded to
                 ``guided_denoise_loop``. Used by the calibration script.
+            refine_audio: Denoise the audio in stage 2 with the video (re-noised
+                at the first stage-2 sigma) and return stage 2's audio. Default
+                ``False`` keeps stage 1's audio as frozen conditioning (upstream
+                ``refine_audio``, ``freeze_audio=not refine_audio``).
 
         Returns:
             Tuple of (video_latent, audio_latent) at full resolution.
         """
-        # --- Text encoding ---
-        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(prompt)
+        self._require_num_frames_source(num_frames)
+        self._require_generated_keyframes_support(generated_keyframes)
+        self._check_teacache_supported(enable_teacache)
+
+        # --- Text encoding (Prompt Relay: encode the combined prompt; the negative
+        # prompt is a single global prompt, unaffected by the local prompts) ---
+        encode_prompt, relay_token_ranges = self._prompt_relay_setup(prompt, prompt_relay)
+        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(
+            encode_prompt, negative_prompt
+        )
+        num_frames = self._resolve_num_frames(
+            num_frames, video_encoding=video_embeds, audio_encoding=audio_embeds, frame_rate=frame_rate
+        )
+        num_text_tokens = video_embeds.shape[1]
+        relay_mask = self._prompt_relay_mask_builder(prompt_relay, relay_token_ranges, num_text_tokens)
+        relay_audio_mask = self._prompt_relay_audio_mask_builder(
+            prompt_relay, relay_token_ranges, num_text_tokens, default_audio_strength=0.0
+        )
 
         # --- Load DiT + VAE encoder + upsampler ---
         if self.dit is None:
@@ -374,6 +427,8 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         assert self.upsampler is not None
 
         # --- Stage 1: Half resolution with CFG ---
+        # Snap to the two-stage grid (multiples of 64) and report if it changed.
+        height, width = snap_output_dimensions(height, width, two_stage=True)
         half_h, half_w = height // 2, width // 2
         F, H_half, W_half = compute_video_latent_shape(num_frames, half_h, half_w)
         video_shape = (1, F * H_half * W_half, 128)
@@ -385,15 +440,18 @@ class TI2VidTwoStagesPipeline(BasePipeline):
 
         # I2V conditioning at half resolution. ``images`` is the upstream-iso
         # multi-anchor list; ``image`` is the legacy single-image shorthand
-        # (frame_idx=0, strength=1.0).
+        # (``ImageConditioningInput.at(image, 0, 1.0)``, a frame-0 replace).
         from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-        from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+        from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
         enc_h_half = H_half * 32
         enc_w_half = W_half * 32
         resolved_images = list(images) if images else []
         if image is not None and not resolved_images:
-            resolved_images = [ImageConditioningInput(path=image, frame_idx=0, strength=1.0)]
+            resolved_images = [ImageConditioningInput.at(image, 0, 1.0)]
+        resolved_images = resolve_frame_indices(resolved_images, num_frames)
+        # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+        resolved_images = self.image_conditioner.resolve_crf(resolved_images)
         conditionings_1: list = []
         if resolved_images:
             conditionings_1 = combined_image_conditionings(
@@ -403,8 +461,11 @@ class TI2VidTwoStagesPipeline(BasePipeline):
                 spatial_dims=(F, H_half, W_half),
                 video_encoder=self.vae_encoder,
                 frame_rate=frame_rate,
-                model_dir=self.model_dir,
             )
+        conditionings_1 = [
+            *conditionings_1,
+            *generated_keyframe_conditionings(generated_keyframes, num_frames, frame_rate=frame_rate),
+        ]
 
         # Stage 1: scalar-blend-then-cond for video matches legacy create_initial_state
         # → apply_conditioning → noise_latent_state(sigma=1) flow bit-exact for both T2V
@@ -469,10 +530,7 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         video_factory = create_multimodal_guider_factory(video_guider_params, negative_context=neg_video_embeds)
         audio_factory = create_multimodal_guider_factory(audio_guider_params, negative_context=neg_audio_embeds)
 
-        teacache_controller = None
-        if enable_teacache:
-            teacache_controller = _build_teacache_controller(stage1_steps, teacache_thresh)
-            teacache_controller.reset()
+        teacache_controller = self._make_stage1_teacache(enable_teacache, stage1_steps, teacache_thresh)
 
         self._pre_denoise_flush(video_state, audio_state)
         output_1 = guided_denoise_loop(
@@ -484,8 +542,11 @@ class TI2VidTwoStagesPipeline(BasePipeline):
             video_guider_factory=video_factory,
             audio_guider_factory=audio_factory,
             sigmas=sigmas_1,
+            video_cross_attention_mask=relay_mask(F, H_half, W_half, video_state.latent.shape[1]),
+            audio_cross_attention_mask=relay_audio_mask(F, audio_state),
             teacache=teacache_controller,
             tap=tap,
+            on_step=self._stepwise_hook(F, H_half, W_half, stage=1),
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -494,7 +555,10 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         self._fuse_distilled_lora(self.dit)
 
         # --- Upscale with denormalize/renormalize ---
-        # Strip appended keyframe tokens (multi-anchor with frame_idx>0).
+        # Strip appended keyframe tokens (guide-bound images, generated keyframe slots).
+        self.generated_keyframes = extract_generated_keyframes(
+            output_1.video_latent, video_state.generated_keyframe_layout, self.video_patchifier, (H_half, W_half)
+        )
         gen_tokens_1 = output_1.video_latent[:, : F * H_half * W_half, :]
         video_half = self.video_patchifier.unpatchify(gen_tokens_1, (F, H_half, W_half))
 
@@ -523,7 +587,6 @@ class TI2VidTwoStagesPipeline(BasePipeline):
                 spatial_dims=(F, H_full, W_full),
                 video_encoder=self.vae_encoder,
                 frame_rate=frame_rate,
-                model_dir=self.model_dir,
             )
 
         # Free VAE encoder + upsampler before Stage 2 denoising
@@ -535,7 +598,7 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         # --- Stage 2: Refine at full resolution (no CFG) ---
         video_tokens, _ = self.video_patchifier.patchify(video_upscaled)
 
-        sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps else STAGE_2_SIGMAS
+        sigmas_2 = shorten_schedule(STAGE_2_SIGMAS, stage2_steps, keep="tail")
         start_sigma = sigmas_2[0]
 
         video_positions_2 = compute_video_positions(F, H_full, W_full, frame_rate=frame_rate)
@@ -555,8 +618,12 @@ class TI2VidTwoStagesPipeline(BasePipeline):
             legacy_scalar_blend=True,
         )
 
-        # Stage 2 audio: legacy used noise_latent_state (bf16 mask path),
-        # so leave legacy_scalar_blend=False (default) to preserve bit-equivalence.
+        # Stage 2 audio: frozen conditioning by default, as upstream
+        # (``denoise_chunks(..., freeze_audio=not refine_audio)``). The model sees
+        # stage 1's audio clean (sigma 0 for the audio prompt AdaLN and the A->V
+        # gate); ``frozen=True`` forces the zero noise scale and the all-zero
+        # denoise mask. With ``refine_audio`` it is re-noised at ``start_sigma``
+        # and denoised with the video.
         audio_tokens_1 = output_1.audio_latent
         audio_state_2 = create_noised_state(
             base_shape=audio_tokens_1.shape,
@@ -566,6 +633,7 @@ class TI2VidTwoStagesPipeline(BasePipeline):
             seed=seed + 2,
             sigma=start_sigma,
             initial_latent=audio_tokens_1,
+            frozen=not refine_audio,
         )
 
         # Stage 2 reuses the same x0_model as stage 1 by default. With
@@ -586,13 +654,19 @@ class TI2VidTwoStagesPipeline(BasePipeline):
             video_text_embeds=video_embeds,
             audio_text_embeds=audio_embeds,
             sigmas=sigmas_2,
+            video_cross_attention_mask=relay_mask(F, H_full, W_full, video_state_2.latent.shape[1]),
+            audio_cross_attention_mask=relay_audio_mask(F, audio_state_2),
+            on_step=self._stepwise_hook(F, H_full, W_full, stage=2),
         )
         if self.low_memory:
             aggressive_cleanup()
 
         gen_tokens_2 = output_2.video_latent[:, : F * H_full * W_full, :]
         video_latent = self.video_patchifier.unpatchify(gen_tokens_2, (F, H_full, W_full))
-        audio_latent = self.audio_patchifier.unpatchify(output_2.audio_latent)
+        # A frozen audio is context, so keep stage 1's latent rather than the
+        # loop's copy of it (upstream keeps ``chunk.audio`` for a frozen modality);
+        # a refined audio is stage 2's output.
+        audio_latent = self.audio_patchifier.unpatchify(output_2.audio_latent if refine_audio else audio_tokens_1)
 
         return video_latent, audio_latent
 
@@ -602,7 +676,7 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         output_path: str,
         height: int = 480,
         width: int = 704,
-        num_frames: int = 97,
+        num_frames: int | AutoDuration = DEFAULT_AUTO_DURATION,
         *,
         frame_rate: float,
         seed: int = 42,
@@ -616,13 +690,35 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         audio_guider_params: MultiModalGuiderParams | None = None,
         enable_teacache: bool = False,
         teacache_thresh: float | None = None,
+        prompt_relay=None,
+        generated_keyframes: int | Sequence[int] = 0,
+        negative_prompt: str | None = None,
+        nag: NAGConfig | None = None,
+        refine_audio: bool = False,
     ) -> str:
         """Generate two-stage video+audio and save to file.
 
         ``stage1_steps`` defaults to ``None`` so subclasses can apply
         their own default (Euler: 30, HQ res_2s: 15) without being
         overridden by this parent method's signature.
+
+        ``prompt_relay`` (a ``PromptRelayInput``) is forwarded only when set;
+        ``generate_two_stage`` wires the mask into both of its denoise loops.
+
+        ``negative_prompt`` is likewise forwarded only when set, so subclasses
+        whose ``generate_two_stage`` lacks the kwarg keep working. CFG-less
+        subclasses (distilled, DFR) raise ``ValueError`` when it is set without ``nag``.
+
+        ``nag`` (Normalized Attention Guidance, the CFG-less subclasses only) is forwarded
+        only when set, too, and so is ``refine_audio`` (``TI2VidTwoStagesPipeline`` only).
+
+        Raises:
+            ValueError: ``refine_audio`` on a subclass whose ``generate_two_stage`` does not take it.
         """
+        if refine_audio and "refine_audio" not in inspect.signature(self.generate_two_stage).parameters:
+            raise ValueError(
+                f"refine_audio is not supported by {type(self).__name__} (TI2VidTwoStagesPipeline only, as upstream)"
+            )
         gen_kwargs: dict = dict(
             prompt=prompt,
             height=height,
@@ -642,6 +738,16 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         )
         if stage1_steps is not None:
             gen_kwargs["stage1_steps"] = stage1_steps
+        if prompt_relay is not None:
+            gen_kwargs["prompt_relay"] = prompt_relay
+        if negative_prompt is not None:
+            gen_kwargs["negative_prompt"] = negative_prompt
+        if nag is not None:
+            gen_kwargs["nag"] = nag
+        if refine_audio:
+            gen_kwargs["refine_audio"] = True
+        if has_generated_keyframes(generated_keyframes):
+            gen_kwargs["generated_keyframes"] = generated_keyframes
         video_latent, audio_latent = self.generate_two_stage(**gen_kwargs)
 
         # Free transformer + encoder to make room for decoders
@@ -656,7 +762,7 @@ class TI2VidTwoStagesPipeline(BasePipeline):
         # Load decoders on-demand
         self._load_decoders()
 
-        result = self._decode_and_save_video(video_latent, audio_latent, output_path, frame_rate=frame_rate)
+        result = self._decode_and_save_video(video_latent, audio_latent, output_path, frame_rate=frame_rate, seed=seed)
 
         # Free decoders so a subsequent generate_and_save call on the same
         # pipeline instance doesn't stack DiT (~26 GB q8) on top of decoders

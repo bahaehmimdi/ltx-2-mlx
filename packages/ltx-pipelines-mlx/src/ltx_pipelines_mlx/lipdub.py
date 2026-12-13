@@ -16,20 +16,31 @@ import logging
 
 import mlx.core as mx
 
-from ltx_core_mlx.components.patchifiers import compute_video_latent_shape
+from ltx_core_mlx.components.patchifiers import (
+    compute_video_latent_shape,
+    snap_output_dimensions,
+)
 from ltx_core_mlx.conditioning.types.reference_audio_cond import AudioConditionByReferenceLatent
 from ltx_core_mlx.model.audio_vae import encode_audio
 from ltx_core_mlx.model.transformer.model import X0Model
 from ltx_core_mlx.utils.audio import load_audio
 from ltx_core_mlx.utils.ffmpeg import probe_video_info
 from ltx_core_mlx.utils.memory import aggressive_cleanup
-from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_token_count, compute_video_positions
+from ltx_core_mlx.utils.positions import (
+    AUDIO_DOWNSAMPLE_FACTOR,
+    AUDIO_HOP_LENGTH,
+    AUDIO_SAMPLE_RATE,
+    compute_audio_positions,
+    compute_audio_token_count,
+    compute_video_positions,
+)
 
 from .ic_lora import ICLoraPipeline
 from .iclora_utils import append_ic_lora_reference_video_conditionings
-from .scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS
+from .scheduler import DISTILLED_SIGMAS, STAGE_2_SIGMAS, shorten_schedule
 from .utils.helpers import create_noised_state
 from .utils.samplers import denoise_loop
+from .utils.types import ImageConditioningInput
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +79,34 @@ def patchify_lipdub_audio_reference_latent(
         Tuple of (patchified tokens ``(1, T, 128)``, positions ``(1, T, 1)``).
     """
     tokens, T = audio_patchifier.patchify(vae_latents)
-    positions = compute_audio_positions(T)  # (1, T, 1)
+    positions = compute_audio_positions(T)  # (1, T, 1) interval midpoints
 
     if negative_positions:
-        aud_dur = float(mx.max(positions).item())
+        # Upstream subtracts the *end* of the last token's interval
+        # (``positions[:, :, -1, 1].max()``), so the reference ends 0.04 s
+        # before the target. Our positions are midpoints: recover that end
+        # from the causal audio timing (token i spans to (4(i+1) - 3) hops).
+        aud_dur = max((T * AUDIO_DOWNSAMPLE_FACTOR + 1 - AUDIO_DOWNSAMPLE_FACTOR), 0) * (
+            AUDIO_HOP_LENGTH / AUDIO_SAMPLE_RATE
+        )
         positions = positions - (aud_dur + 0.04)
 
     return tokens, positions.astype(mx.float32)
+
+
+def fit_audio_latent_to_clip(latent: mx.array, num_tokens: int) -> mx.array:
+    """Slice or right zero-pad an audio VAE latent ``(B, C, T, F)`` to ``num_tokens`` frames.
+
+    Mirrors upstream ``chunks.layout.audio_latent_for_layout`` for a window starting at
+    frame 0: the reference audio covers exactly the generated clip, and a source shorter
+    than the clip is zero-padded on the right.
+    """
+    available = latent[:, :, :num_tokens, :]
+    pad = num_tokens - available.shape[2]
+    if pad <= 0:
+        return available
+    zeros = mx.zeros((*available.shape[:2], pad, available.shape[3]), dtype=available.dtype)
+    return mx.concatenate([available, zeros], axis=2)
 
 
 class LipDubPipeline(ICLoraPipeline):
@@ -122,7 +154,7 @@ class LipDubPipeline(ICLoraPipeline):
         height: int = 480,
         width: int = 704,
         reference_strength: float = 1.0,
-        images: list[tuple[str, int, float]] | None = None,
+        images: list[ImageConditioningInput | tuple[str, int, float]] | None = None,
         seed: int = 42,
         stage1_steps: int | None = None,
         stage2_steps: int | None = None,
@@ -154,7 +186,11 @@ class LipDubPipeline(ICLoraPipeline):
             self.prompt_encoder.free()
             aggressive_cleanup()
 
-        ref_audio_latent = self._encode_reference_audio_vae_latent(reference_video_path)
+        # Upstream fits the source audio to the clip window before patchifying it.
+        ref_audio_latent = fit_audio_latent_to_clip(
+            self._encode_reference_audio_vae_latent(reference_video_path),
+            compute_audio_token_count(num_frames, frame_rate=frame_rate),
+        )
         ref_audio_tokens, ref_audio_positions = patchify_lipdub_audio_reference_latent(
             ref_audio_latent,
             self.audio_patchifier,
@@ -165,12 +201,17 @@ class LipDubPipeline(ICLoraPipeline):
             aggressive_cleanup()
 
         self.load()
+        # ICLoraPipeline.load() leaves the upsampler out; lipdub always upscales.
+        if self.upsampler is None:
+            self._load_upsampler()
         assert self.dit is not None
         assert self.vae_encoder is not None
 
         self._fuse_loras()
 
         # ===== Stage 1 (half-res) =====
+        # Snap to the two-stage grid (multiples of 64) and report if it changed.
+        height, width = snap_output_dimensions(height, width, two_stage=True)
         half_h, half_w = height // 2, width // 2
         F, H_half, W_half = compute_video_latent_shape(num_frames, half_h, half_w)
         video_shape = (1, F * H_half * W_half, 128)
@@ -181,13 +222,16 @@ class LipDubPipeline(ICLoraPipeline):
         audio_positions = compute_audio_positions(audio_T)
 
         from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-        from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+        from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
         stage_1_conditionings: list = []
         if images:
             normalized = [
-                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput(*img) for img in images
+                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput.at(*img) for img in images
             ]
+            normalized = resolve_frame_indices(normalized, num_frames)
+            # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+            normalized = self.image_conditioner.resolve_crf(normalized)
             stage_1_conditionings.extend(
                 combined_image_conditionings(
                     normalized,
@@ -207,6 +251,7 @@ class LipDubPipeline(ICLoraPipeline):
             num_frames=num_frames,
             video_encoder=self.vae_encoder,
             reference_downscale_factor=self.reference_downscale_factor,
+            frame_rate=frame_rate,
             conditioning_attention_strength=1.0,
             conditioning_attention_mask=None,
         )
@@ -236,7 +281,7 @@ class LipDubPipeline(ICLoraPipeline):
         )
         audio_state = ref_cond.apply(audio_state, num_noisy_tokens=audio_T)
 
-        sigmas_1 = DISTILLED_SIGMAS[: stage1_steps + 1] if stage1_steps else DISTILLED_SIGMAS
+        sigmas_1 = shorten_schedule(DISTILLED_SIGMAS, stage1_steps, keep="start")
         x0_model = X0Model(self.dit)
         self._pre_denoise_flush(video_state, audio_state)
         output_1 = denoise_loop(
@@ -246,6 +291,7 @@ class LipDubPipeline(ICLoraPipeline):
             video_text_embeds=video_embeds,
             audio_text_embeds=audio_embeds,
             sigmas=sigmas_1,
+            on_step=self._stepwise_hook(F, H_half, W_half, stage=1),
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -271,8 +317,11 @@ class LipDubPipeline(ICLoraPipeline):
         stage_2_conditionings: list = []
         if images:
             normalized = [
-                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput(*img) for img in images
+                img if isinstance(img, ImageConditioningInput) else ImageConditioningInput.at(*img) for img in images
             ]
+            normalized = resolve_frame_indices(normalized, num_frames)
+            # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+            normalized = self.image_conditioner.resolve_crf(normalized)
             stage_2_conditionings.extend(
                 combined_image_conditionings(
                     normalized,
@@ -292,6 +341,7 @@ class LipDubPipeline(ICLoraPipeline):
             num_frames=num_frames,
             video_encoder=self.vae_encoder,
             reference_downscale_factor=self.reference_downscale_factor,
+            frame_rate=frame_rate,
             conditioning_attention_strength=1.0,
             conditioning_attention_mask=None,
         )
@@ -304,7 +354,7 @@ class LipDubPipeline(ICLoraPipeline):
         # Intentional divergence from ic_lora.py which reloads a clean transformer.
 
         video_tokens_up, _ = self.video_patchifier.patchify(video_upscaled)
-        sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps else STAGE_2_SIGMAS
+        sigmas_2 = shorten_schedule(STAGE_2_SIGMAS, stage2_steps, keep="tail")
         start_sigma = sigmas_2[0]
 
         video_positions_2 = compute_video_positions(F, H_full, W_full, frame_rate=frame_rate)
@@ -319,7 +369,8 @@ class LipDubPipeline(ICLoraPipeline):
             initial_latent=video_tokens_up,
         )
 
-        # Stage 2 audio is frozen (upstream noise_scale=0, frozen=True).
+        # Stage 2 audio is frozen (upstream ``dubit.py:319-325`` sets
+        # ``ModalitySpec(frozen=True, noise_scale=0.0)``).
         # sigma=0 + initial_latent=s1 keeps the audio unchanged through Euler steps.
         audio_state_2 = create_noised_state(
             base_shape=s1_audio_latent_tokens.shape,
@@ -329,8 +380,24 @@ class LipDubPipeline(ICLoraPipeline):
             seed=seed + 2,
             sigma=0.0,
             initial_latent=s1_audio_latent_tokens,
+            frozen=True,
         )
-        audio_state_2 = ref_cond.apply(audio_state_2, num_noisy_tokens=audio_T)
+        # Stage 2's audio reference is the stage-1 generated audio, not the source clip's
+        # (upstream ``_audio_conditionings(latent=None)``: the chunk's own audio).
+        s1_ref_tokens, s1_ref_positions = patchify_lipdub_audio_reference_latent(
+            self.audio_patchifier.unpatchify(s1_audio_latent_tokens),
+            self.audio_patchifier,
+            negative_positions=True,
+        )
+        ref_cond_2 = AudioConditionByReferenceLatent(
+            patchified=s1_ref_tokens,
+            positions=s1_ref_positions,
+            strength=1.0,
+        )
+        # Upstream applies conditionings first and zeroes the mask after (``blocks.py:235-240``); applying the
+        # audio reference after the freeze is equivalent only because its strength is 1.0 (reference mask 0),
+        # which keeps the frozen state's mask all zero. Revisit the order if that strength ever changes.
+        audio_state_2 = ref_cond_2.apply(audio_state_2, num_noisy_tokens=audio_T)
 
         self._pre_denoise_flush(video_state_2, audio_state_2)
         output_2 = denoise_loop(
@@ -340,6 +407,7 @@ class LipDubPipeline(ICLoraPipeline):
             video_text_embeds=video_embeds,
             audio_text_embeds=audio_embeds,
             sigmas=sigmas_2,
+            on_step=self._stepwise_hook(F, H_full, W_full, stage=2),
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -360,7 +428,7 @@ class LipDubPipeline(ICLoraPipeline):
         height: int = 480,
         width: int = 704,
         reference_strength: float = 1.0,
-        images: list[tuple[str, int, float]] | None = None,
+        images: list[ImageConditioningInput | tuple[str, int, float]] | None = None,
         seed: int = 42,
         stage1_steps: int | None = None,
         stage2_steps: int | None = None,

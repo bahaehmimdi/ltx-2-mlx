@@ -18,14 +18,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
-import numpy as np
 from huggingface_hub import snapshot_download
 
 from ltx_core_mlx.model.transformer.model import LTXModel, LTXModelConfig
 from ltx_core_mlx.utils.memory import aggressive_cleanup
-from ltx_core_mlx.utils.weights import apply_quantization, load_split_safetensors
+from ltx_core_mlx.utils.weights import (
+    apply_quantization,
+    load_split_safetensors,
+    validate_config_matches_weights,
+)
 
 if TYPE_CHECKING:
+    from ltx_core_mlx.loader.lora_adapters import AttachedLoras
+    from ltx_core_mlx.model.video_vae.diffusion_decoder.keyframes import DecodeKeyframes
     from ltx_pipelines_mlx.utils.blocks import AudioDecoder, VideoDecoder
 
 
@@ -35,48 +40,6 @@ def resolve_model_dir(model_dir: str | Path) -> Path:
     if path.exists():
         return path
     return Path(snapshot_download(str(model_dir)))
-
-
-def detect_model_version(model_dir: str | Path) -> str:
-    """Detect the LTX checkpoint version from a model dir's transformer config.
-
-    Reads ``embedded_config.json`` (preferred) or ``config.json`` in the model
-    dir and returns:
-
-    - ``"2.5.0"`` when the config sets ``use_keyframes_abs_pos_embedding: true``
-      (the LTX-2.5 DiT marker tensor) or an explicit ``model_version`` field
-      starting with ``2.5``;
-    - ``"2.3"`` otherwise (the local port's default).
-
-    The 2.5 transformer weights are otherwise 1:1 compatible with the 2.3
-    loader (same architecture / key names), so this only gates the text
-    encoder path and optional components.
-
-    Args:
-        model_dir: Local model directory (already resolved).
-
-    Returns:
-        ``"2.5.0"`` or ``"2.3"``.
-    """
-    import json
-
-    model_dir = Path(model_dir)
-    for name in ("embedded_config.json", "config.json"):
-        path = model_dir / name
-        if not path.exists():
-            continue
-        try:
-            config = json.loads(path.read_text())
-        except (json.JSONDecodeError, OSError):
-            continue
-        transformer = config.get("transformer", config)
-        model_version = transformer.get("model_version")
-        if isinstance(model_version, str) and model_version.startswith("2.5"):
-            return "2.5.0"
-        if transformer.get("use_keyframes_abs_pos_embedding"):
-            return "2.5.0"
-        return "2.3"
-    return "2.3"
 
 
 def resolve_lora_path(path: str) -> str:
@@ -128,6 +91,34 @@ def fuse_pending_loras(
     return fused_sd.sd
 
 
+def attach_pending_loras(
+    dit: LTXModel,
+    lora_paths: list[tuple[str, float]],
+) -> AttachedLoras:
+    """Attach LoRAs to a loaded transformer as run-time adapters (``LTX2_LORA_MODE=unfused``).
+
+    The unfused counterpart of :func:`fuse_pending_loras`: same files, same key renaming, but the
+    weights are left as loaded and every targeted layer adds ``(x @ A^T) @ B^T`` at run time.
+    """
+    from ltx_core_mlx.loader.lora_adapters import attach_loras
+    from ltx_core_mlx.loader.primitives import LoraStateDictWithStrength
+    from ltx_core_mlx.loader.sd_ops import LTXV_LORA_COMFY_RENAMING_MAP
+    from ltx_core_mlx.loader.sft_loader import SafetensorsStateDictLoader
+
+    loader = SafetensorsStateDictLoader()
+    lora_sds = []
+    for lora_path, strength in lora_paths:
+        resolved = resolve_lora_path(lora_path)
+        lora_sd = loader.load(resolved, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP)
+        lora_sds.append(LoraStateDictWithStrength(state_dict=lora_sd, strength=strength))
+        print(f"  Attaching LoRA (unfused): {lora_path} (strength={strength:.2f})", file=sys.stderr)
+
+    handle = attach_loras(dit, lora_sds)
+    del lora_sds
+    aggressive_cleanup()
+    return handle
+
+
 def load_transformer(
     transformer_path: Path,
     *,
@@ -146,6 +137,7 @@ def load_transformer(
     hardcoded dataclass defaults (issue #37).
     """
     config = LTXModelConfig.from_checkpoint_dir(transformer_path.parent)
+    validate_config_matches_weights(transformer_path, config)
     dit = LTXModel(config)
     weights = load_split_safetensors(transformer_path, prefix="transformer.")
     if low_ram_streaming:
@@ -192,15 +184,14 @@ def save_waveform(waveform: mx.array, path: str, sample_rate: int = 48000) -> No
         num_channels = 1
         wav = wav[:, None]
 
-    wav_np = np.array(wav.astype(mx.float32), dtype=np.float32)
-    wav_np = np.clip(wav_np, -1.0, 1.0)
-    wav_int16 = (wav_np * 32767).astype(np.int16)
+    wav_int16 = mx.contiguous((mx.clip(wav.astype(mx.float32), -1.0, 1.0) * 32767).astype(mx.int16))
+    mx.eval(wav_int16)
 
     with wave.open(path, "w") as wf:
         wf.setnchannels(num_channels)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(wav_int16.tobytes())
+        wf.writeframes(memoryview(wav_int16))
 
 
 def decode_and_save_video(
@@ -212,20 +203,47 @@ def decode_and_save_video(
     *,
     frame_rate: float,
     low_memory: bool = True,
+    generate_audio: bool = True,
+    seed: int = 0,
+    keyframes: DecodeKeyframes | None = None,
 ) -> str:
     """Decode audio+video latents and mux to mp4 via ffmpeg.
 
     Args:
         video_decoder: :class:`VideoDecoder` block (loads vae_decoder lazily).
         audio_decoder: :class:`AudioDecoder` block (audio VAE + vocoder).
+            Never touched when ``generate_audio`` is ``False``.
         video_latent: Encoded video latent.
         audio_latent: Encoded audio latent.
         output_path: Destination mp4 path.
         frame_rate: Output frame rate.
         low_memory: When ``True`` aggressively releases intermediate
             buffers between audio and video decode.
+        generate_audio: When ``False`` (``--no-audio``, #126) skip the audio
+            decode entirely and write an mp4 with no audio track. The video
+            stream is identical either way: the DiT already produced the
+            audio latent jointly, only its decode + mux is skipped.
+        seed: Forwarded to ``video_decoder.decode_and_stream`` only when
+            non-zero, so callers (and stand-in test doubles) that pre-date
+            the diffusion decoder's seeded noise draw keep working
+            unchanged with the default seed. The conv decoder ignores it.
+        keyframes: Forwarded to ``video_decoder.decode_and_stream`` only
+            when given (not ``None``), so callers that pre-date the
+            keyframe-aware decode keep working unchanged. The conv decoder
+            warns and ignores it.
     """
     import tempfile
+
+    decode_kwargs = {"seed": seed} if seed else {}
+    if keyframes is not None:
+        decode_kwargs["keyframes"] = keyframes
+
+    if not generate_audio:
+        video_decoder.decode_and_stream(
+            video_latent, output_path, frame_rate=frame_rate, audio_path=None, **decode_kwargs
+        )
+        aggressive_cleanup()
+        return output_path
 
     waveform = audio_decoder(audio_latent)
     if low_memory:
@@ -235,7 +253,9 @@ def decode_and_save_video(
         audio_path = _tmp.name
     save_waveform(waveform, audio_path, sample_rate=48000)
 
-    video_decoder.decode_and_stream(video_latent, output_path, frame_rate=frame_rate, audio_path=audio_path)
+    video_decoder.decode_and_stream(
+        video_latent, output_path, frame_rate=frame_rate, audio_path=audio_path, **decode_kwargs
+    )
 
     Path(audio_path).unlink(missing_ok=True)
     aggressive_cleanup()
@@ -251,29 +271,27 @@ def combined_image_conditionings(
     spatial_dims: tuple[int, int, int],
     video_encoder,
     frame_rate: float,
-    model_dir: str | Path | None = None,
 ):
     """Build a list of conditioning items from a list of input images.
 
-    Mirrors upstream ``ltx_pipelines.utils.helpers.combined_image_conditionings``:
+    Mirrors upstream ``ltx_pipelines.utils.helpers.image_conditionings`` +
+    ``LoadedImageConditioning.to_item`` (v1.5.0), dispatching on the binding:
 
-    - First image with ``frame_idx == 0`` becomes a
-      :class:`VideoConditionByLatentIndex` (replaces latent[0]).
-    - Other images become :class:`VideoConditionByKeyframeIndex`
-      entries appended at their respective frame indices.
+    - :class:`ImageReplace` at pixel frame ``f`` becomes a
+      :class:`VideoConditionByLatentIndex` replacing latent
+      ``replacement_latent_index(f)`` (``0`` for frame 0, ``1 + (f - 1) // 8``
+      otherwise).
+    - :class:`ImageGuide` becomes a :class:`VideoConditionByKeyframeIndex`
+      appended at its pixel frame.
 
     Args:
-        images: List of :class:`ImageConditioningInput`.
+        images: List of :class:`ImageConditioningInput` whose ``crf`` has
+            been resolved (``ImageConditioner.resolve_crf``).
         enc_h: Encoder spatial height (must be divisible by 32).
         enc_w: Encoder spatial width.
         spatial_dims: ``(F, H, W)`` latent shape of the target video.
         video_encoder: VAE encoder instance (must expose ``encode``).
         frame_rate: Frame rate for keyframe positions.
-        model_dir: Optional model dir. When given, the image CRF default is
-            resolved per model version (LTX-2.5 → 18, 2.3 → 33); an explicit
-            ``crf`` on the conditioning item always wins, except an explicit
-            value equal to the 2.3 default (33) is treated as unset and
-            re-resolved for the active version.
 
     Returns:
         List of conditioning items ready to feed into
@@ -281,33 +299,26 @@ def combined_image_conditionings(
     """
     from ltx_core_mlx.conditioning.types.keyframe_cond import VideoConditionByKeyframeIndex
     from ltx_core_mlx.conditioning.types.latent_cond import VideoConditionByLatentIndex
-    from ltx_pipelines_mlx.utils.media_io import (
-        DEFAULT_IMAGE_CRF,
-        default_image_crf,
-        load_image_and_preprocess,
-    )
-
-    # Per-version I2V image CRF default: the 2.3 port inherits upstream's 33;
-    # the official 2.5 pipelines preprocess at 18 (fix #4).
-    version_crf = default_image_crf(detect_model_version(model_dir)) if model_dir is not None else DEFAULT_IMAGE_CRF
+    from ltx_pipelines_mlx.utils.media_io import load_image_and_preprocess
+    from ltx_pipelines_mlx.utils.types import replacement_latent_index
 
     conditionings: list = []
     for img in images:
-        # Forward the per-image CRF (upstream-iso). Falls back to the
-        # version-aware default (33 for 2.3, 18 for 2.5) when the image item
-        # doesn't expose a CRF field or still carries the 2.3 default.
-        img_crf = getattr(img, "crf", None)
-        if img_crf is None or img_crf == DEFAULT_IMAGE_CRF:
-            img_crf = version_crf
-        img_tensor = load_image_and_preprocess(img.path, enc_h, enc_w, crf=img_crf)
+        # Forward the per-image CRF (upstream-iso). It must already be resolved
+        # against the checkpoint (``ImageConditioner.resolve_crf``); a ``None``
+        # CRF raises in ``preprocess`` rather than silently defaulting.
+        img_tensor = load_image_and_preprocess(img.path, enc_h, enc_w, crf=img.crf)
         img_tensor = img_tensor[:, :, None, :, :]  # add F=1 dim
         ref_latent = video_encoder.encode(img_tensor)  # (1, 128, 1, H', W')
         ref_tokens = ref_latent.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
+        # Evaluate while the encoder is loaded: left lazy, the encode would run inside the first
+        # denoising step, with the VAE encoder still referenced next to the DiT.
+        mx.eval(ref_tokens)
 
-        if img.frame_idx == 0:
+        if img.replaces:
             conditionings.append(
                 VideoConditionByLatentIndex(
-                    frame_indices=[0],
+                    frame_indices=[replacement_latent_index(img.frame_idx)],
                     clean_latent=ref_tokens,
                     strength=img.strength,
                 )
@@ -326,9 +337,9 @@ def combined_image_conditionings(
 
 
 __all__ = [
+    "attach_pending_loras",
     "combined_image_conditionings",
     "decode_and_save_video",
-    "detect_model_version",
     "fuse_pending_loras",
     "load_dev_transformer",
     "load_transformer",

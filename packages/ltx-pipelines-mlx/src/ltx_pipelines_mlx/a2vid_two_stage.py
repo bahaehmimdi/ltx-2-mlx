@@ -2,7 +2,7 @@
 
 Matches the reference architecture:
   Stage 1: Dev model + CFG at half resolution, audio frozen (encoded from input).
-  Stage 2: Dev + distilled LoRA fused, refine video + audio at full resolution.
+  Stage 2: Dev + distilled LoRA fused, refine the video at full resolution, audio still frozen.
 
 Requires the dev model + distilled LoRA weights (e.g. dgrauet/ltx-2.3-mlx-q8).
 
@@ -14,12 +14,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import mlx.core as mx
+from mlx_arsenal.diffusion import TeaCacheController
 
 from ltx_core_mlx.components.guiders import (
     MultiModalGuiderParams,
     create_multimodal_guider_factory,
 )
-from ltx_core_mlx.components.patchifiers import compute_video_latent_shape
+from ltx_core_mlx.components.patchifiers import (
+    compute_video_latent_shape,
+    snap_output_dimensions,
+)
 from ltx_core_mlx.conditioning.types.latent_cond import (
     LatentState,
 )
@@ -28,17 +32,145 @@ from ltx_core_mlx.model.transformer.model import X0Model
 from ltx_core_mlx.utils.audio import load_audio
 from ltx_core_mlx.utils.memory import aggressive_cleanup
 from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_token_count, compute_video_positions
-from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule
+from ltx_pipelines_mlx._base import BasePipeline
+from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule, shorten_schedule
 from ltx_pipelines_mlx.ti2vid_two_stages import DEFAULT_CFG_SCALE, TI2VidTwoStagesPipeline
+from ltx_pipelines_mlx.utils.blocks import snap_num_frames
 from ltx_pipelines_mlx.utils.helpers import create_noised_state
-from ltx_pipelines_mlx.utils.samplers import denoise_loop, guided_denoise_loop
+from ltx_pipelines_mlx.utils.samplers import OnStepFn, denoise_loop, guided_denoise_loop
+
+
+def encode_source_audio(
+    pipe: BasePipeline,
+    audio_path: str | Path,
+    *,
+    num_frames: int,
+    frame_rate: float,
+    start_time: float,
+    max_duration: float,
+) -> mx.array:
+    """Encode the input audio into the tokens that condition the clip.
+
+    Loads the audio VAE encoder, and frees it again under ``low_memory``.
+
+    Args:
+        pipe: Pipeline whose audio encoder, processor and patchifier are used.
+        audio_path: Input audio file.
+        num_frames: Clip length in pixel frames (already snapped to the causal grid).
+        frame_rate: Clip frame rate.
+        start_time: Where to start reading the audio, in seconds.
+        max_duration: How much audio to read, in seconds.
+
+    Returns:
+        ``(1, audio_T, 128)`` audio tokens covering the clip.
+
+    Raises:
+        ValueError: when the file has no audio or the audio is shorter than the clip.
+    """
+    pipe._load_audio_encoder()
+    assert pipe.audio_encoder is not None
+    assert pipe.audio_processor is not None
+
+    audio_data = load_audio(
+        audio_path,
+        target_sample_rate=16000,
+        start_time=start_time,
+        max_duration=max_duration,
+    )
+    if audio_data is None:
+        raise ValueError(f"No audio found in {audio_path}")
+
+    audio_latent = encode_audio(
+        audio_data.waveform,
+        audio_data.sample_rate,
+        pipe.audio_encoder,
+        pipe.audio_processor,
+    )
+
+    # Patchify audio to tokens
+    audio_T = compute_audio_token_count(num_frames, frame_rate)
+    # Upstream asserts the sliced latent matches the target shape in
+    # ``create_initial_state``; without this check a short clip leaves
+    # fewer tokens than positions and fails deep in RoPE.
+    if audio_latent.shape[2] < audio_T:
+        raise ValueError(
+            f"Audio is too short for the requested clip: {audio_latent.shape[2]} audio latent frames "
+            f"available, {audio_T} needed for {num_frames} frames at {frame_rate} fps "
+            f"({num_frames / frame_rate:.2f} s). Use a longer audio segment, fewer frames, "
+            "or pad the audio with silence."
+        )
+    audio_latent = audio_latent[:, :, :audio_T, :]
+    audio_tokens, _ = pipe.audio_patchifier.patchify(audio_latent)  # (1, audio_T, 128)
+    # Evaluate now, while the encoder is loaded: the tokens are lazy and ``mx.synchronize()`` only waits for
+    # work already queued, so without this the encoder stays referenced until stage 1 first reads them.
+    mx.eval(audio_tokens)
+
+    # Free audio encoder via composition block
+    if pipe.low_memory:
+        pipe.audio_conditioner.free()
+    return audio_tokens
+
+
+def decode_with_source_audio(
+    pipe: BasePipeline,
+    video_latent: mx.array,
+    output_path: str,
+    *,
+    audio_path: str | Path,
+    start_time: float,
+    num_frames: int,
+    frame_rate: float,
+) -> None:
+    """Decode the video and mux the input audio into it, not a VAE-decoded track.
+
+    The original waveform is higher fidelity than the audio VAE's reconstruction;
+    it is trimmed to the exact video duration to keep it in sync.
+
+    Args:
+        pipe: Pipeline whose video decoder block is loaded.
+        video_latent: Full-resolution video latent, ``(1, 128, F, H, W)``.
+        output_path: Output video path.
+        audio_path: Input audio file.
+        start_time: Where the clip's audio starts in the file, in seconds.
+        num_frames: Clip length in pixel frames.
+        frame_rate: Clip frame rate.
+    """
+    import tempfile
+
+    video_duration = num_frames / frame_rate
+    audio_data_48k = load_audio(
+        audio_path,
+        target_sample_rate=48000,
+        start_time=start_time,
+        max_duration=video_duration,
+    )
+    if audio_data_48k is not None:
+        # Trim to exact sample count for video duration
+        max_samples = int(video_duration * 48000)
+        waveform_48k = audio_data_48k.waveform[:, :, :max_samples]
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as _tmp:
+            temp_audio = _tmp.name
+        pipe._save_waveform(waveform_48k, temp_audio, sample_rate=48000)
+    else:
+        temp_audio = None
+
+    try:
+        pipe.video_decoder_block.decode_and_stream(
+            video_latent,
+            output_path,
+            frame_rate=frame_rate,
+            audio_path=temp_audio,
+        )
+    finally:
+        if temp_audio is not None:
+            Path(temp_audio).unlink(missing_ok=True)
 
 
 class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
     """Audio-to-Video two-stage generation pipeline.
 
     Stage 1: Dev model + CFG at half spatial resolution, audio frozen.
-    Stage 2: Dev + distilled LoRA fused, refine video + audio at full resolution.
+    Stage 2: Dev + distilled LoRA fused, refine the video at full resolution, audio still frozen.
 
     Inherits from TI2VidTwoStagesPipeline for dev model loading, LoRA fusion,
     upsampler, VAE encoder, and decoder management.
@@ -64,6 +196,8 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
         sigmas: list[float],
         cfg_scale: float = 3.0,
         stg_scale: float = 1.0,
+        on_step: OnStepFn | None = None,
+        teacache_controller: TeaCacheController | None = None,
     ) -> object:
         """Run Stage 1 denoising with Euler + CFG. Override for HQ (res2s)."""
         # Video: full guidance (ref LTX_2_3_PARAMS)
@@ -90,6 +224,8 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             video_guider_factory=video_factory,
             audio_guider_factory=audio_factory,
             sigmas=sigmas,
+            on_step=on_step,
+            teacache=teacache_controller,
         )
 
     def generate_and_save(
@@ -111,6 +247,9 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
         images=None,
         audio_start_time: float = 0.0,
         audio_max_duration: float | None = None,
+        negative_prompt: str | None = None,
+        enable_teacache: bool = False,
+        teacache_thresh: float | None = None,
     ) -> str:
         """Generate video from audio and save to file.
 
@@ -133,49 +272,42 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             image: Optional reference image for I2V conditioning (first frame).
             audio_start_time: Start time in seconds for audio.
             audio_max_duration: Max audio duration.
+            negative_prompt: Negative prompt for CFG. ``None`` (default) uses
+                ``DEFAULT_NEGATIVE_PROMPT``; any string (including ``""``) is
+                encoded verbatim.
+            enable_teacache: When True, run stage 1 with a TeaCacheController
+                built from the Euler coefficients calibrated for
+                ``--two-stage`` (opt-in, default False). Raises on LTX-2.5 packs.
+            teacache_thresh: Optional override for the preset's default
+                ``rel_l1_thresh``. Higher = more skipping = faster but
+                lossier. Ignored when ``enable_teacache=False``.
 
         Returns:
             Path to the output video file.
         """
         if audio_path is None:
             raise ValueError("audio_path is required for A2VidPipelineTwoStage")
+        self._check_teacache_supported(enable_teacache)
+        num_frames = snap_num_frames(num_frames)
 
         if audio_max_duration is None:
             audio_max_duration = num_frames / frame_rate
 
         # --- Encode audio ---
-        self._load_audio_encoder()
-        assert self.audio_encoder is not None
-        assert self.audio_processor is not None
-
-        audio_data = load_audio(
+        audio_tokens = encode_source_audio(
+            self,
             audio_path,
-            target_sample_rate=16000,
+            num_frames=num_frames,
+            frame_rate=frame_rate,
             start_time=audio_start_time,
             max_duration=audio_max_duration,
         )
-        if audio_data is None:
-            raise ValueError(f"No audio found in {audio_path}")
-
-        audio_latent = encode_audio(
-            audio_data.waveform,
-            audio_data.sample_rate,
-            self.audio_encoder,
-            self.audio_processor,
-        )
-
-        # Patchify audio to tokens
-        audio_T = compute_audio_token_count(num_frames, frame_rate)
-        audio_latent = audio_latent[:, :, :audio_T, :]
-        audio_tokens, _ = self.audio_patchifier.patchify(audio_latent)  # (1, audio_T, 128)
-        mx.synchronize()
-
-        # Free audio encoder via composition block
-        if self.low_memory:
-            self.audio_conditioner.free()
+        audio_T = audio_tokens.shape[1]
 
         # --- Text encoding (positive + negative for CFG) ---
-        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(prompt)
+        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(
+            prompt, negative_prompt
+        )
 
         # --- Load DiT (defer VAE encoder + upsampler to after Stage 1 for memory) ---
         if self.dit is None:
@@ -183,23 +315,28 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
         assert self.dit is not None
 
         # --- Stage 1: Half resolution with CFG, audio frozen ---
+        # Snap to the two-stage grid (multiples of 64) and report if it changed.
+        height, width = snap_output_dimensions(height, width, two_stage=True)
         half_h, half_w = height // 2, width // 2
         F, H_half, W_half = compute_video_latent_shape(num_frames, half_h, half_w)
         video_shape = (1, F * H_half * W_half, 128)
 
-        video_positions_1 = compute_video_positions(F, H_half, W_half)
+        video_positions_1 = compute_video_positions(F, H_half, W_half, frame_rate=frame_rate)
         audio_positions = compute_audio_positions(audio_T)
 
         # I2V conditioning at half resolution. ``images`` is the upstream-iso
         # multi-anchor list; ``image`` is the legacy single-image shorthand.
         from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-        from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+        from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
         enc_h_half = H_half * 32
         enc_w_half = W_half * 32
         resolved_images = list(images) if images else []
         if image is not None and not resolved_images:
-            resolved_images = [ImageConditioningInput(path=image, frame_idx=0, strength=1.0)]
+            resolved_images = [ImageConditioningInput.at(image, 0, 1.0)]
+        resolved_images = resolve_frame_indices(resolved_images, num_frames)
+        # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+        resolved_images = self.image_conditioner.resolve_crf(resolved_images)
         conditionings_1: list = []
         if resolved_images:
 
@@ -213,8 +350,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
                     frame_rate=frame_rate,
                     model_dir=self.model_dir,
                 )
-                mx.synchronize()
-                return conds
+                return conds  # evaluated by combined_image_conditionings
 
             conditionings_1 = self.image_conditioner(_encode_combined, free_after=self.low_memory)
             if self.low_memory:
@@ -233,18 +369,22 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             legacy_scalar_blend=True,
         )
 
-        # Audio frozen in Stage 1 (denoise_mask=0 = preserve)
+        # Audio frozen in Stage 1 (denoise_mask=0 = preserve; upstream
+        # ``a2vid_two_stage.py:264-273`` sets ``ModalitySpec(frozen=True)``).
         audio_state_1 = LatentState(
             latent=audio_tokens,
             clean_latent=audio_tokens,
             denoise_mask=mx.zeros((1, audio_tokens.shape[1], 1), dtype=mx.bfloat16),
             positions=audio_positions,
+            frozen=True,
         )
 
         # Stage 1 denoising
         num_tokens = F * H_half * W_half
         sigmas_1 = ltx2_schedule(stage1_steps, num_tokens=num_tokens)
         x0_model = X0Model(self.dit)
+
+        teacache_controller = self._make_stage1_teacache(enable_teacache, stage1_steps, teacache_thresh)
 
         output_1 = self._denoise_stage1(
             x0_model=x0_model,
@@ -257,6 +397,8 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             sigmas=sigmas_1,
             cfg_scale=cfg_scale,
             stg_scale=stg_scale,
+            on_step=self._stepwise_hook(F, H_half, W_half, stage=1),
+            teacache_controller=teacache_controller,
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -269,7 +411,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             self._load_upsampler()
         assert self.upsampler is not None
 
-        # Strip appended keyframe tokens (multi-anchor with frame_idx>0).
+        # Strip appended keyframe tokens (guide-bound images, generated keyframe slots).
         gen_tokens_1 = output_1.video_latent[:, : F * H_half * W_half, :]
         video_half = self.video_patchifier.unpatchify(gen_tokens_1, (F, H_half, W_half))
         H_full = H_half * 2
@@ -280,7 +422,8 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             v_denorm = encoder.denormalize_latent(v_mlx).transpose(0, 4, 1, 2, 3)
             v_up = self.upsampler(v_denorm)
             v_up_renorm = encoder.normalize_latent(v_up.transpose(0, 2, 3, 4, 1)).transpose(0, 4, 1, 2, 3)
-            mx.synchronize()
+            # Evaluate before the encoder is freed (``mx.synchronize()`` only waits for queued work).
+            mx.eval(v_up_renorm)
             conds: list = []
             if resolved_images:
                 enc_h_full = H_full * 32
@@ -306,10 +449,10 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
         # --- Stage 2: Refine at full resolution (no CFG) ---
         video_tokens, _ = self.video_patchifier.patchify(video_upscaled)
 
-        sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps else STAGE_2_SIGMAS
+        sigmas_2 = shorten_schedule(STAGE_2_SIGMAS, stage2_steps, keep="tail")
         start_sigma = sigmas_2[0]
 
-        video_positions_2 = compute_video_positions(F, H_full, W_full)
+        video_positions_2 = compute_video_positions(F, H_full, W_full, frame_rate=frame_rate)
 
         # Stage 2 video: scalar-blend bit-matches legacy inline arithmetic.
         video_state_2 = create_noised_state(
@@ -323,7 +466,8 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             legacy_scalar_blend=True,
         )
 
-        # Stage 2 audio: default mask path matches legacy noise_latent_state.
+        # Stage 2 audio: frozen (upstream ``a2vid_two_stage.py:302-313`` also
+        # sets ``ModalitySpec(frozen=True)`` in Stage 2).
         audio_state_2 = create_noised_state(
             base_shape=audio_tokens.shape,
             conditionings=[],
@@ -332,6 +476,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             seed=seed + 2,
             sigma=start_sigma,
             initial_latent=audio_tokens,
+            frozen=True,
         )
 
         self._pre_denoise_flush(video_state_2, audio_state_2)
@@ -342,6 +487,7 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
             video_text_embeds=video_embeds,
             audio_text_embeds=audio_embeds,
             sigmas=sigmas_2,
+            on_step=self._stepwise_hook(F, H_full, W_full, stage=2),
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -357,36 +503,15 @@ class A2VidPipelineTwoStage(TI2VidTwoStagesPipeline):
 
         self._load_decoders()
 
-        # Use original audio for output (higher fidelity than VAE-decoded)
-        # Trim to exact video duration to ensure sync
-        import tempfile
-
-        video_duration = num_frames / frame_rate
-        audio_data_48k = load_audio(
-            audio_path,
-            target_sample_rate=48000,
-            start_time=audio_start_time,
-            max_duration=video_duration,
-        )
-        if audio_data_48k is not None:
-            # Trim to exact sample count for video duration
-            max_samples = int(video_duration * 48000)
-            waveform_48k = audio_data_48k.waveform[:, :, :max_samples]
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as _tmp:
-                temp_audio = _tmp.name
-            self._save_waveform(waveform_48k, temp_audio, sample_rate=48000)
-        else:
-            temp_audio = None
-
-        self.video_decoder_block.decode_and_stream(
+        decode_with_source_audio(
+            self,
             video_latent,
             output_path,
+            audio_path=audio_path,
+            start_time=audio_start_time,
+            num_frames=num_frames,
             frame_rate=frame_rate,
-            audio_path=temp_audio,
         )
-
-        if temp_audio is not None:
-            Path(temp_audio).unlink(missing_ok=True)
         aggressive_cleanup()
 
         return output_path

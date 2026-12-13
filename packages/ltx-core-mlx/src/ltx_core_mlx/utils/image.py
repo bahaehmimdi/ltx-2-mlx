@@ -28,7 +28,7 @@ def prepare_image_for_encoding(
     image: Image.Image | str,
     height: int,
     width: int,
-    crf: int = 33,
+    crf: int | None = 33,
 ) -> mx.array:
     """Legacy alias for :func:`ltx_pipelines_mlx.utils.media_io.load_image_and_preprocess`.
 
@@ -40,9 +40,14 @@ def prepare_image_for_encoding(
 
     1. (str path) decode → uint8 RGB array.
        (PIL.Image input) bypass decode, use directly.
-    2. H.264 round-trip at ``crf`` (default 33; pass ``crf=0`` to skip).
-    3. Aspect-preserving resize + center crop to ``(height, width)``.
-    4. Normalize ``[0, 1] → [-1, 1]``, ``HWC → BCHW``, bfloat16.
+    2. H.264 round-trip at ``crf`` (pass ``crf=0`` to skip). The default 33
+       is the pre-2.4 value and is kept only for import-stable callers that
+       have no checkpoint to resolve against; the pipelines and the trainer's
+       validation sampler pass the CRF resolved from the checkpoint
+       (``ImageConditioner.resolve_crf`` / ``default_image_crf``). ``None``
+       raises, as upstream.
+    3. Aspect-preserving bilinear resize (on floats) + center crop to ``(height, width)``.
+    4. Normalize ``x / 127.5 - 1`` (``[-1, 1]``), ``HWC → BCHW``, bfloat16.
 
     Returns:
         mx.array of shape ``(1, 3, H, W)`` in ``[-1, 1]``, bfloat16.
@@ -64,12 +69,10 @@ def prepare_image_for_encoding(
     if image.mode != "RGB":
         image = image.convert("RGB")
     arr = np.asarray(image, dtype=np.uint8)
-    if crf and crf > 0:
-        arr = preprocess(arr, crf=crf)
+    arr = preprocess(arr, crf=crf)
     cropped = resize_and_center_crop(arr, height, width)
 
-    f = np.asarray(cropped, dtype=np.float32) / 255.0
-    f = f * 2.0 - 1.0
+    f = cropped / np.float32(127.5) - np.float32(1.0)
     tensor = mx.array(f).transpose(2, 0, 1)[None, ...]
     return tensor.astype(mx.bfloat16)
 

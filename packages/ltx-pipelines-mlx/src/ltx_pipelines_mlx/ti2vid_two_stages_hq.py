@@ -9,6 +9,8 @@ Ported from ltx-pipelines/src/ltx_pipelines/ti2vid_two_stages_hq.py
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import mlx.core as mx
 from mlx_arsenal.diffusion import TeaCacheController
 
@@ -16,14 +18,19 @@ from ltx_core_mlx.components.guiders import (
     MultiModalGuiderParams,
     create_multimodal_guider_factory,
 )
-from ltx_core_mlx.components.patchifiers import compute_video_latent_shape
+from ltx_core_mlx.components.patchifiers import (
+    compute_video_latent_shape,
+    snap_output_dimensions,
+)
+from ltx_core_mlx.conditioning.types.keyframe_slots import extract_generated_keyframes
 from ltx_core_mlx.model.transformer.model import X0Model
 from ltx_core_mlx.utils.memory import aggressive_cleanup
 from ltx_core_mlx.utils.positions import compute_audio_positions, compute_audio_token_count, compute_video_positions
-from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule
+from ltx_pipelines_mlx.scheduler import STAGE_2_SIGMAS, ltx2_schedule, shorten_schedule
 from ltx_pipelines_mlx.ti2vid_two_stages import DEFAULT_CFG_SCALE, TI2VidTwoStagesPipeline
-from ltx_pipelines_mlx.utils.helpers import create_noised_state
-from ltx_pipelines_mlx.utils.samplers import denoise_loop, res2s_denoise_loop
+from ltx_pipelines_mlx.utils.helpers import create_noised_state, generated_keyframe_conditionings
+from ltx_pipelines_mlx.utils.samplers import res2s_denoise_loop
+from ltx_pipelines_mlx.utils.types import DEFAULT_AUTO_DURATION, AutoDuration
 
 # TeaCache calibration constants for the HQ res_2s path (LTX-2 stage 1, 30
 # steps, 384x576x65 reference shape, MLX bf16 q8). Calibrated 2026-04-27 from
@@ -81,12 +88,22 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         distilled_lora_strength: LoRA fusion strength.
     """
 
+    def _make_stage1_teacache(
+        self, enable_teacache: bool, stage1_steps: int, teacache_thresh: float | None
+    ) -> TeaCacheController | None:
+        """Same as the Euler base, with the coefficients calibrated on res_2s."""
+        if not enable_teacache:
+            return None
+        controller = _build_hq_teacache_controller(stage1_steps, teacache_thresh)
+        controller.reset()
+        return controller
+
     def generate_two_stage(
         self,
         prompt: str,
         height: int = 480,
         width: int = 704,
-        num_frames: int = 97,
+        num_frames: int | AutoDuration = DEFAULT_AUTO_DURATION,
         *,
         frame_rate: float,
         seed: int = 42,
@@ -96,6 +113,9 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         stg_scale: float = 0.0,
         image: str | None = None,
         images=None,
+        prompt_relay=None,
+        negative_prompt: str | None = None,
+        generated_keyframes: int | Sequence[int] = 0,
         video_guider_params: MultiModalGuiderParams | None = None,
         audio_guider_params: MultiModalGuiderParams | None = None,
         enable_teacache: bool = False,
@@ -107,10 +127,28 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         Same as TI2VidTwoStagesPipeline.generate_two_stage but uses res_2s sampler
         for Stage 1 instead of Euler. ``enable_teacache`` / ``teacache_thresh``
         / ``tap`` are forwarded to ``res2s_denoise_loop`` exactly as in the
-        Euler path.
+        Euler path. ``num_frames`` may be an :class:`AutoDuration` request,
+        resolved after prompt encoding (see :meth:`TI2VidTwoStagesPipeline.generate_two_stage`).
+        ``negative_prompt`` has the same semantics as in the parent (``None`` =
+        ``DEFAULT_NEGATIVE_PROMPT``).
         """
-        # --- Text encoding ---
-        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(prompt)
+        self._require_num_frames_source(num_frames)
+        self._require_generated_keyframes_support(generated_keyframes)
+        self._check_teacache_supported(enable_teacache)
+
+        # --- Text encoding (Prompt Relay: encode the combined prompt) ---
+        encode_prompt, relay_token_ranges = self._prompt_relay_setup(prompt, prompt_relay)
+        video_embeds, audio_embeds, neg_video_embeds, neg_audio_embeds = self._encode_text_with_negative(
+            encode_prompt, negative_prompt
+        )
+        num_frames = self._resolve_num_frames(
+            num_frames, video_encoding=video_embeds, audio_encoding=audio_embeds, frame_rate=frame_rate
+        )
+        num_text_tokens = video_embeds.shape[1]
+        relay_mask = self._prompt_relay_mask_builder(prompt_relay, relay_token_ranges, num_text_tokens)
+        relay_audio_mask = self._prompt_relay_audio_mask_builder(
+            prompt_relay, relay_token_ranges, num_text_tokens, default_audio_strength=0.0
+        )
 
         # --- Load DiT + VAE encoder + upsampler ---
         if self.dit is None:
@@ -125,6 +163,8 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         assert self.upsampler is not None
 
         # --- Stage 1: Half resolution with res_2s sampler + guidance ---
+        # Snap to the two-stage grid (multiples of 64) and report if it changed.
+        height, width = snap_output_dimensions(height, width, two_stage=True)
         half_h, half_w = height // 2, width // 2
         F, H_half, W_half = compute_video_latent_shape(num_frames, half_h, half_w)
         video_shape = (1, F * H_half * W_half, 128)
@@ -136,15 +176,18 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
 
         # I2V conditioning at half resolution. ``images`` is the upstream-iso
         # multi-anchor list; ``image`` is the legacy single-image shorthand
-        # (frame_idx=0, strength=1.0).
+        # (``ImageConditioningInput.at(image, 0, 1.0)``, a frame-0 replace).
         from ltx_pipelines_mlx.utils._orchestration import combined_image_conditionings
-        from ltx_pipelines_mlx.utils.args import ImageConditioningInput
+        from ltx_pipelines_mlx.utils.args import ImageConditioningInput, resolve_frame_indices
 
         enc_h_half = H_half * 32
         enc_w_half = W_half * 32
         resolved_images = list(images) if images else []
         if image is not None and not resolved_images:
-            resolved_images = [ImageConditioningInput(path=image, frame_idx=0, strength=1.0)]
+            resolved_images = [ImageConditioningInput.at(image, 0, 1.0)]
+        resolved_images = resolve_frame_indices(resolved_images, num_frames)
+        # Unset CRFs take the checkpoint generation's value (upstream ``resolve_crf``).
+        resolved_images = self.image_conditioner.resolve_crf(resolved_images)
         conditionings_1: list = []
         if resolved_images:
             conditionings_1 = combined_image_conditionings(
@@ -156,6 +199,10 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
                 frame_rate=frame_rate,
                 model_dir=self.model_dir,
             )
+        conditionings_1 = [
+            *conditionings_1,
+            *generated_keyframe_conditionings(generated_keyframes, num_frames, frame_rate=frame_rate),
+        ]
 
         # Stage 1 video/audio: legacy_scalar_blend=True for bit-exact match
         # (see ti2vid_two_stages.py for rationale).
@@ -207,10 +254,7 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         audio_factory = create_multimodal_guider_factory(audio_guider_params, negative_context=neg_audio_embeds)
 
         # Stage 1: res_2s with guidance
-        teacache_controller = None
-        if enable_teacache:
-            teacache_controller = _build_hq_teacache_controller(stage1_steps, teacache_thresh)
-            teacache_controller.reset()
+        teacache_controller = self._make_stage1_teacache(enable_teacache, stage1_steps, teacache_thresh)
         self._pre_denoise_flush(video_state, audio_state)
         output_1 = res2s_denoise_loop(
             model=x0_model,
@@ -221,8 +265,11 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
             sigmas=sigmas_1,
             video_guider_factory=video_factory,
             audio_guider_factory=audio_factory,
+            video_cross_attention_mask=relay_mask(F, H_half, W_half, video_state.latent.shape[1]),
+            audio_cross_attention_mask=relay_audio_mask(F, audio_state),
             teacache=teacache_controller,
             tap=tap,
+            on_step=self._stepwise_hook(F, H_half, W_half, stage=1),
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -231,9 +278,12 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         self._fuse_distilled_lora(self.dit)
 
         # --- Upscale with denormalize/renormalize ---
-        # Strip any appended keyframe tokens (multi-anchor with frame_idx>0
-        # appends via VideoConditionByKeyframeIndex; only the base
+        # Strip any appended keyframe tokens (guide-bound images append them
+        # via VideoConditionByKeyframeIndex; only the base
         # F*H*W tokens are spatial latent we need to unpatchify).
+        self.generated_keyframes = extract_generated_keyframes(
+            output_1.video_latent, video_state.generated_keyframe_layout, self.video_patchifier, (H_half, W_half)
+        )
         gen_tokens_1 = output_1.video_latent[:, : F * H_half * W_half, :]
         video_half = self.video_patchifier.unpatchify(gen_tokens_1, (F, H_half, W_half))
 
@@ -273,7 +323,7 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         # --- Stage 2: Refine at full resolution (no CFG) ---
         video_tokens, _ = self.video_patchifier.patchify(video_upscaled)
 
-        sigmas_2 = STAGE_2_SIGMAS[: stage2_steps + 1] if stage2_steps else STAGE_2_SIGMAS
+        sigmas_2 = shorten_schedule(STAGE_2_SIGMAS, stage2_steps, keep="tail")
         start_sigma = sigmas_2[0]
 
         video_positions_2 = compute_video_positions(F, H_full, W_full, frame_rate=frame_rate)
@@ -303,15 +353,19 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
             initial_latent=audio_tokens_1,
         )
 
-        # Stage 2: simple denoising (no CFG)
+        # Stage 2: res_2s without guidance, as upstream (``SimpleDenoiser`` +
+        # ``res2s_audio_video_denoising_loop`` on the stage-2 distilled sigmas).
         self._pre_denoise_flush(video_state_2, audio_state_2)
-        output_2 = denoise_loop(
+        output_2 = res2s_denoise_loop(
             model=x0_model,
             video_state=video_state_2,
             audio_state=audio_state_2,
             video_text_embeds=video_embeds,
             audio_text_embeds=audio_embeds,
             sigmas=sigmas_2,
+            video_cross_attention_mask=relay_mask(F, H_full, W_full, video_state_2.latent.shape[1]),
+            audio_cross_attention_mask=relay_audio_mask(F, audio_state_2),
+            on_step=self._stepwise_hook(F, H_full, W_full, stage=2),
         )
         if self.low_memory:
             aggressive_cleanup()
@@ -319,6 +373,10 @@ class TI2VidTwoStagesHQPipeline(TI2VidTwoStagesPipeline):
         # Strip appended keyframe tokens before unpatchify (see stage 1).
         gen_tokens_2 = output_2.video_latent[:, : F * H_full * W_full, :]
         video_latent = self.video_patchifier.unpatchify(gen_tokens_2, (F, H_full, W_full))
-        audio_latent = self.audio_patchifier.unpatchify(output_2.audio_latent)
+        # Stage 2 refines video only; discard its audio and keep stage 1's
+        # (upstream ti2vid_two_stages.py: ``video_state, _ = self.stage_2(...)``
+        # then decodes the stage-1 ``audio_state``). Stage 2 still runs the
+        # audio modality as model context for the joint forward.
+        audio_latent = self.audio_patchifier.unpatchify(audio_tokens_1)
 
         return video_latent, audio_latent
