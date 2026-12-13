@@ -199,7 +199,8 @@ class TPBasicAVTransformerBlock(BasicAVTransformerBlock):
                  video_rope_freqs=None, audio_rope_freqs=None,
                  video_cross_rope_freqs=None, audio_cross_rope_freqs=None,
                  video_attention_mask=None, audio_attention_mask=None,
-                 perturbations=None, block_idx=0):
+                 video_cross_attention_mask=None, audio_cross_attention_mask=None,
+                 perturbations=None, block_idx=0, nag=None):
         from ltx_core_mlx.guidance.perturbations import PerturbationType
         vdim, adim = video_hidden.shape[-1], audio_hidden.shape[-1]
 
@@ -248,7 +249,8 @@ class TPBasicAVTransformerBlock(BasicAVTransformerBlock):
                 video_prompt_adaln_params, self.prompt_scale_shift_table, 2, vdim)
             text_v = video_text_embeds * (1.0 + vp_scale) + vp_shift
             video_hidden = video_hidden + tp.all_sum(self.attn2(
-                video_normed, encoder_hidden_states=text_v)) * v_gate_ca
+                video_normed, encoder_hidden_states=text_v,
+                attention_mask=video_cross_attention_mask)) * v_gate_ca
 
         # 4. Audio text cross-attention
         if audio_text_embeds is not None:
@@ -257,7 +259,8 @@ class TPBasicAVTransformerBlock(BasicAVTransformerBlock):
                 audio_prompt_adaln_params, self.audio_prompt_scale_shift_table, 2, adim)
             text_a = audio_text_embeds * (1.0 + ap_scale) + ap_shift
             audio_hidden = audio_hidden + tp.all_sum(self.audio_attn2(
-                audio_normed, encoder_hidden_states=text_a)) * a_gate_ca
+                audio_normed, encoder_hidden_states=text_a,
+                attention_mask=audio_cross_attention_mask)) * a_gate_ca
 
         # 5-6. AV cross-modal attention
         video_norm3 = self._rms_norm(video_hidden)
@@ -335,6 +338,7 @@ _ARRAY_KWARGS = [
     "video_text_embeds", "audio_text_embeds",
     "video_positions", "audio_positions",
     "video_attention_mask", "audio_attention_mask",
+    "video_cross_attention_mask", "audio_cross_attention_mask",
     "video_timesteps", "audio_timesteps",
     "video_keyframes_mask",
 ]
