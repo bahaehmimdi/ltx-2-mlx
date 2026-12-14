@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>LTX Studio</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+:root{--bg:#111;--bg2:#1a1a1a;--bg3:#222;--border:#444;--accent:#2d8cf0;--text:#e0e0e0;--dim:#888;--red:#e55;--green:#4c8}
+body{background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+/* Top bar: mode tabs */
+.tabs{display:flex;background:var(--bg2);border-bottom:1px solid var(--border);padding:0 4px}
+.tabs button{background:none;border:none;color:var(--dim);padding:8px 14px;font-size:12px;cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+.tabs button:hover{color:var(--text)}
+.tabs button.active{color:var(--accent);border-bottom-color:var(--accent)}
+/* Main layout */
+.main{display:flex;flex:1;overflow:hidden}
+/* Left panel: settings */
+.panel{width:280px;min-width:220px;background:var(--bg2);border-right:1px solid var(--border);overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px}
+.panel h3{font-size:11px;text-transform:uppercase;color:var(--dim);letter-spacing:.5px;margin:6px 0 2px}
+.row{display:flex;gap:6px;align-items:center}
+.row label{font-size:11px;color:var(--dim);min-width:55px}
+.row input,.row select{flex:1;background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:4px 6px;border-radius:3px;font-size:12px}
+.row input[type=number]{width:60px;flex:none}
+.row input[type=range]{flex:1}
+textarea{width:100%;background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:6px;border-radius:3px;font-size:12px;resize:vertical;min-height:50px}
+.file-row{display:flex;gap:4px;align-items:center}
+.file-row button{background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:3px 8px;border-radius:3px;font-size:11px;cursor:pointer;white-space:nowrap}
+.file-row button:hover{background:#333}
+.file-row .path{flex:1;font-size:10px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-row img{width:36px;height:36px;border-radius:3px;object-fit:cover}
+/* Image anchor list */
+.anchor-list{display:flex;flex-direction:column;gap:4px}
+.anchor-item{display:flex;gap:4px;align-items:center;background:var(--bg);padding:4px;border-radius:3px;font-size:11px}
+.anchor-item img{width:32px;height:32px;border-radius:2px;object-fit:cover}
+.anchor-item input{width:50px}
+.anchor-item select{width:60px}
+.anchor-item .rm{background:none;border:none;color:var(--red);cursor:pointer;font-size:14px;padding:0 4px}
+/* Video conditioning list */
+.vc-list{display:flex;flex-direction:column;gap:4px}
+.vc-item{display:flex;gap:4px;align-items:center;background:var(--bg);padding:4px;border-radius:3px;font-size:11px}
+.vc-item .path{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim)}
+.vc-item input{width:50px}
+.vc-item .rm{background:none;border:none;color:var(--red);cursor:pointer;font-size:14px;padding:0 4px}
+.lora-item{display:flex;gap:4px;align-items:center;background:var(--bg);padding:4px;border-radius:3px;font-size:11px}
+.lora-item .name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.lora-item input[type=number]{width:50px}
+.lora-item input[type=checkbox]{margin:0}
+.lora-item .rm{background:none;border:none;color:var(--red);cursor:pointer;font-size:14px;padding:0 4px}
+/* Buttons */
+.go-btn{background:var(--accent);color:#fff;border:none;padding:8px 16px;border-radius:4px;cursor:pointer;font-size:13px;font-weight:600;width:100%}
+.go-btn:hover{background:#1a6fd1}
+.go-btn:disabled{opacity:.4;cursor:default}
+.small-btn{background:var(--bg3);border:1px solid var(--border);color:var(--text);padding:3px 8px;border-radius:3px;font-size:11px;cursor:pointer}
+.small-btn:hover{background:#333}
+/* Preview area */
+.preview{flex:1;display:flex;align-items:center;justify-content:center;background:#000;position:relative;overflow:hidden}
+.preview video,.preview canvas{max-width:100%;max-height:100%;object-fit:contain}
+.preview .ph{color:#555;font-size:14px}
+/* Status bar */
+.status{padding:5px 10px;background:var(--bg2);font-size:11px;color:var(--dim);display:flex;justify-content:space-between;align-items:center;gap:8px}
+.status .bar{height:3px;background:#333;border-radius:2px;flex:1;max-width:300px}
+.status .bar .fill{height:100%;background:var(--accent);border-radius:2px;transition:width .3s}
+/* Sections hidden by mode */
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="tabs" id="tabs">
+  <button class="active" data-mode="t2v">T2V</button>
+  <button data-mode="i2v">I2V</button>
+  <button data-mode="v2v">V2V / Retake</button>
+  <button data-mode="extend">Extend</button>
+  <button data-mode="iclora">IC-LoRA</button>
+  <button data-mode="lipdub">LipDub</button>
+  <button data-mode="dentiste" style="color:#c9a84c">Dentiste</button>
+</div>
+<div class="main">
+<div class="panel" id="settings">
+  <!-- Prompt -->
+  <h3>Prompt</h3>
+  <textarea id="prompt" placeholder="Describe the video...">A beautiful cinematic scene with gentle motion, photorealistic, 4K</textarea>
+  <div class="row" id="negRow">
+    <label>Negative</label>
+    <input type="text" id="negPrompt" placeholder="Optional negative prompt">
+  </div>
+
+  <!-- Presets -->
+  <h3>Preset</h3>
+  <div class="row">
+    <label>Quality</label>
+    <select id="preset" onchange="applyPreset()">
+      <option value="speed">Speed (256px, 4 steps, skip S2)</option>
+      <option value="draft">Draft (384px, 6 steps, 1 S2)</option>
+      <option value="balanced" selected>Balanced (480-704, 8 steps, 2 S2)</option>
+      <option value="quality">Quality (704-768, 8 steps, 3 S2)</option>
+      <option value="max">Max (768-1024, 8 steps, 3 S2, RIFE x4)</option>
+      <option value="custom">Custom</option>
+    </select>
+  </div>
+  <div class="row">
+    <label>Ratio</label>
+    <select id="ratio" onchange="applyRatio()">
+      <option value="landscape" selected>Landscape (16:9)</option>
+      <option value="portrait">Portrait (9:16)</option>
+      <option value="square">Square (1:1)</option>
+      <option value="cinematic">Cinematic (21:9)</option>
+      <option value="4:3">Classic (4:3)</option>
+      <option value="custom">Custom</option>
+    </select>
+  </div>
+
+  <!-- Resolution -->
+  <h3>Output</h3>
+  <div class="row">
+    <label>Width</label><input type="number" id="width" value="704" step="64" min="128" max="1280">
+    <label>Height</label><input type="number" id="height" value="480" step="64" min="128" max="1280">
+  </div>
+  <div class="row">
+    <label>Frames</label>
+    <select id="frames">
+      <option value="17">17</option><option value="33">33</option><option value="65">65</option>
+      <option value="97" selected>97</option><option value="121">121</option>
+    </select>
+    <label>FPS</label><input type="number" id="fps" value="24" min="1" max="60" style="width:45px">
+  </div>
+  <div class="row">
+    <label>Seed</label><input type="number" id="seed" value="42" min="0">
+  </div>
+
+  <!-- Steps -->
+  <h3>Steps</h3>
+  <div class="row">
+    <label>Stage 1</label><input type="number" id="s1steps" value="8" min="1" max="30" style="width:50px">
+    <label>Stage 2</label>
+    <select id="s2steps"><option value="0">skip</option><option value="1">1</option><option value="2">2</option><option value="3" selected>3</option></select>
+  </div>
+  <div class="row" id="cfgRow">
+    <label>CFG</label><input type="number" id="cfg" value="3.0" step="0.5" min="0" max="20" style="width:55px">
+    <label>STG</label><input type="number" id="stg" value="1.0" step="0.1" min="0" max="5" style="width:55px">
+  </div>
+
+  <!-- TeaCache -->
+  <h3>TeaCache <span style="font-size:0.65em;color:#888">(dev model only, ignored on distilled 8-step)</span></h3>
+  <div class="row">
+    <label>Enable</label>
+    <select id="teacache" onchange="document.getElementById('teacacheOptsRow').style.display=this.value==='on'?'flex':'none'">
+      <option value="off" selected>Disabled</option>
+      <option value="on">Enabled (~1.2-2x speed)</option>
+    </select>
+  </div>
+  <div class="row" id="teacacheOptsRow" style="display:none">
+    <label>Threshold</label>
+    <input type="number" id="teacacheThresh" value="0.5" step="0.1" min="0.1" max="3.0" style="width:60px" title="Lower = less skip (safer quality). 0.5 = ~22% skip/1.2x. 1.0 = ~55% skip/2x. 1.5 = ~69% skip/3x">
+    <span style="font-size:0.7em;color:#888;margin-left:4px">0.5=safe, 1.0=fast, 1.5=max</span>
+  </div>
+
+  <!-- LoRAs -->
+  <h3>LoRAs</h3>
+  <div>
+    <div style="display:flex;gap:4px;margin-bottom:4px">
+      <button class="small-btn" onclick="addLora()">+ Browse...</button>
+      <button class="small-btn" onclick="scanLoras()">Scan ~/Documents</button>
+    </div>
+    <div id="loraList" class="anchor-list"></div>
+  </div>
+
+  <!-- Image anchors (I2V, IC-LoRA, Extend, LipDub) -->
+  <h3 class="sec-anchors">Image Anchors</h3>
+  <div class="sec-anchors">
+    <button class="small-btn" onclick="addAnchor()">+ Add Image</button>
+    <div class="anchor-list" id="anchorList"></div>
+  </div>
+
+  <!-- Source video (V2V/Retake, Extend) -->
+  <h3 class="sec-video">Source Video</h3>
+  <div class="sec-video">
+    <div class="file-row">
+      <button onclick="pickVideo()">Choose...</button>
+      <span class="path" id="videoPath">No video selected</span>
+    </div>
+  </div>
+
+  <!-- Retake range -->
+  <div class="sec-retake">
+    <h3>Retake Range</h3>
+    <div class="row">
+      <label>Start</label><input type="number" id="retakeStart" value="0" min="0" style="width:55px">
+      <label>End</label><input type="number" id="retakeEnd" value="15" min="1" style="width:55px">
+    </div>
+    <div class="row">
+      <label>Steps</label><input type="number" id="retakeSteps" value="8" min="1" max="50" style="width:50px">
+    </div>
+  </div>
+
+  <!-- Extend -->
+  <div class="sec-extend">
+    <h3>Extend</h3>
+    <div class="row">
+      <label>Add frames</label><input type="number" id="extendFrames" value="12" min="1" max="30" style="width:55px">
+    </div>
+  </div>
+
+  <!-- IC-LoRA video conditioning -->
+  <h3 class="sec-iclora">IC-LoRA Conditioning</h3>
+  <div class="sec-iclora">
+    <div class="row">
+      <label>Pack</label>
+      <select id="icloraPack">
+        <option value="In-Outpainting">In-Outpainting</option>
+        <option value="Union-Control">Union-Control</option>
+        <option value="Colorization">Colorization</option>
+      </select>
+    </div>
+    <div class="row">
+      <label>Attn str</label><input type="number" id="icloraStr" value="1.0" step="0.1" min="0" max="2" style="width:55px">
+    </div>
+    <div class="row">
+      <label title="Single stage = no upscale">Single</label>
+      <input type="checkbox" id="icloraSingle">
+      <label title="Skip stage 2">Skip S2</label>
+      <input type="checkbox" id="icloraSkipS2">
+    </div>
+    <button class="small-btn" onclick="addVC()">+ Add Reference Video</button>
+    <div class="vc-list" id="vcList"></div>
+  </div>
+
+  <!-- LipDub reference -->
+  <div class="sec-lipdub">
+    <h3>LipDub Reference</h3>
+    <div class="file-row">
+      <button onclick="pickLipRef()">Choose...</button>
+      <span class="path" id="lipRefPath">No reference video</span>
+    </div>
+    <div class="row">
+      <label>Ref str</label><input type="number" id="lipRefStr" value="1.0" step="0.1" min="0" max="2" style="width:55px">
+    </div>
+  </div>
+
+  <!-- Post-process -->
+  <h3>Post-process</h3>
+  <div class="row">
+    <label>RIFE</label>
+    <select id="rife"><option value="0">off</option><option value="1">x2</option><option value="2" selected>x4</option><option value="3">x8</option></select>
+  </div>
+  <div class="row">
+    <label>Upscale</label>
+    <select id="upscaler">
+      <option value="none">None</option>
+      <optgroup label="MLX">
+        <option value="seedvr2-3b">SeedVR2 3B (MLX)</option>
+      </optgroup>
+      <optgroup label="Instagirl 4x">
+        <option value="4x-UltraSharpV2">UltraSharp V2</option>
+        <option value="4x-Nomos8kHAT-L-otf">Nomos8k HAT-L</option>
+        <option value="4x-Nomos2-hq-mosr">Nomos2 HQ MOSR</option>
+        <option value="4x-PurePhoto-span">PurePhoto SPAN</option>
+        <option value="4x-PurePhoto-RealPLSKR">PurePhoto RealPLKSR</option>
+        <option value="4x-Nomos2-hq-drct-l">Nomos2 HQ DRCT-L</option>
+        <option value="4x-Nomos2-hq-atd">Nomos2 HQ ATD</option>
+        <option value="4x-RealWebPhoto-v2-rgt-s">RealWebPhoto RGT-S</option>
+        <option value="4x-Rybu">Rybu (Compact)</option>
+        <option value="4x-craft-pretrain">CRAFT</option>
+        <option value="4x-realSR-BSRGAN-DFOWMFC-s64w8-SwinIR-L-x4-GAN">SwinIR-L GAN</option>
+      </optgroup>
+      <optgroup label="Instagirl 2x">
+        <option value="2x-HFA2kAVCEDSR-M">HFA2k EDSR-M</option>
+        <option value="2x-AnimeSharpV4-Fast-RCAN-PU">AnimeSharp RCAN</option>
+      </optgroup>
+    </select>
+  </div>
+  <div class="row" id="upscaleOptsRow" style="display:none">
+    <label>Scale</label><input type="number" id="upscaleScale" value="2" min="1" max="8" step="1" style="width:50px">
+    <label>Tile</label><input type="number" id="upscaleTile" value="256" min="64" max="1024" step="64" style="width:60px">
+  </div>
+
+  <!-- Dentiste batch section -->
+  <div class="mode-section" data-for="dentiste" style="display:none">
+    <h3>Site Dentiste — Batch 6 vidéos</h3>
+    <div style="font-size:11px;color:var(--dim);margin:4px 0 8px">Génère 6 vidéos pour dentiste.bahaedev.com avec watermark "bahaedev" et compression webm/mp4.</div>
+    <div id="dentiste-list" style="font-size:11px;display:flex;flex-direction:column;gap:3px">
+      <div data-vid="hero-clinic"><span style="color:var(--accent)">●</span> hero-clinic — Hall d'accueil luxueux</div>
+      <div data-vid="clinic-interior"><span style="color:var(--accent)">●</span> clinic-interior — Salle de soin</div>
+      <div data-vid="reception-luxury"><span style="color:var(--accent)">●</span> reception — Réception marble</div>
+      <div data-vid="salle-soin"><span style="color:var(--accent)">●</span> salle-soin — Équipements</div>
+      <div data-vid="smile-result"><span style="color:var(--accent)">●</span> smile-result — Sourire portrait</div>
+      <div data-vid="tech-equipment"><span style="color:var(--accent)">●</span> tech-equipment — Scanner CBCT</div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label>Seed</label><input type="number" id="dentisteSeed" value="42" min="0" style="width:70px">
+    </div>
+    <div class="row">
+      <label>Deploy</label>
+      <select id="dentisteAutoDeploy"><option value="yes">Auto deploy CF</option><option value="no">Local only</option></select>
+    </div>
+  </div>
+
+  <div style="flex:1"></div>
+  <button class="go-btn" id="goBtn" onclick="generate()">Generate</button>
+  <button class="go-btn" id="dentisteBtn" onclick="generateDentiste()" style="display:none;background:#c9a84c;color:#0a1628;font-weight:bold">Générer 6 Vidéos Dentiste</button>
+</div>
+
+<!-- Preview -->
+<div class="preview" id="previewArea">
+  <canvas id="canvas" style="display:none"></canvas>
+  <div class="ph" id="ph">Select a mode and configure settings</div>
+</div>
+</div>
+<div class="status">
+  <span id="statusText">Ready</span>
+  <div class="bar"><div class="fill" id="progressFill" style="width:0%"></div></div>
+  <span id="timeText"></span>
+</div>
+
+<script>
+const MODE_SECTIONS = {
+  t2v:     { anchors:false, video:false, retake:false, extend:false, iclora:false, lipdub:false, cfg:false },
+  i2v:     { anchors:true,  video:false, retake:false, extend:false, iclora:false, lipdub:false, cfg:false },
+  v2v:     { anchors:false, video:true,  retake:true,  extend:false, iclora:false, lipdub:false, cfg:true  },
+  extend:  { anchors:true,  video:true,  retake:false, extend:true,  iclora:false, lipdub:false, cfg:false },
+  iclora:  { anchors:true,  video:false, retake:false, extend:false, iclora:true,  lipdub:false, cfg:false },
+  lipdub:  { anchors:true,  video:false, retake:false, extend:false, iclora:false, lipdub:true,  cfg:false },
+};
+let mode = 't2v';
+let videoPath = null, lipRefPath = null;
+let anchors = []; // {path, b64, frameIdx, strength, binding}
+let vcList = [];   // {path, strength}
+let loraList = [];  // {path, name, strength, enabled}
+let animFrames = [], animIdx = 0, animTimer = null;
+
+// Presets
+const PRESETS = {
+  speed:    { w:256, h:256, frames:33, s1:4, s2:'0', rife:'2', fps:12, upscaler:'none' },
+  draft:    { w:384, h:384, frames:65, s1:6, s2:'1', rife:'2', fps:24, upscaler:'none' },
+  balanced: { w:704, h:480, frames:97, s1:8, s2:'2', rife:'2', fps:24, upscaler:'none' },
+  quality:  { w:704, h:480, frames:97, s1:8, s2:'3', rife:'0', fps:24, upscaler:'none' },
+  max:      { w:768, h:768, frames:121,s1:8, s2:'3', rife:'2', fps:24, upscaler:'4x-UltraSharpV2' },
+};
+const RATIOS = {
+  landscape: [704,480],  portrait: [480,704],  square: [512,512],
+  cinematic: [768,320],  '4:3': [640,480],
+};
+function applyPreset() {
+  const p = PRESETS[document.getElementById('preset').value];
+  if (!p) return;
+  const r = document.getElementById('ratio').value;
+  if (r !== 'custom' && RATIOS[r]) {
+    // Scale the ratio dims to match preset's total pixel area
+    const [rw, rh] = RATIOS[r];
+    const area = p.w * p.h;
+    const scale = Math.sqrt(area / (rw * rh));
+    document.getElementById('width').value = Math.round(rw * scale / 64) * 64;
+    document.getElementById('height').value = Math.round(rh * scale / 64) * 64;
+  } else {
+    document.getElementById('width').value = p.w;
+    document.getElementById('height').value = p.h;
+  }
+  document.getElementById('frames').value = p.frames;
+  document.getElementById('s1steps').value = p.s1;
+  document.getElementById('s2steps').value = p.s2;
+  document.getElementById('rife').value = p.rife;
+  document.getElementById('fps').value = p.fps;
+  document.getElementById('upscaler').value = p.upscaler;
+  document.getElementById('upscaleOptsRow').style.display = p.upscaler !== 'none' ? 'flex' : 'none';
+}
+function applyRatio() {
+  const r = document.getElementById('ratio').value;
+  if (r === 'custom' || !RATIOS[r]) return;
+  document.getElementById('preset').value = 'custom';
+  const [rw, rh] = RATIOS[r];
+  // Keep current pixel area
+  const curW = +document.getElementById('width').value;
+  const curH = +document.getElementById('height').value;
+  const area = curW * curH;
+  const scale = Math.sqrt(area / (rw * rh));
+  document.getElementById('width').value = Math.round(rw * scale / 64) * 64;
+  document.getElementById('height').value = Math.round(rh * scale / 64) * 64;
+}
+
+// Upscaler options visibility
+document.getElementById('upscaler').addEventListener('change', function() {
+  const show = this.value !== 'none';
+  document.getElementById('upscaleOptsRow').style.display = show ? 'flex' : 'none';
+  if (this.value === 'seedvr2-3b') {
+    document.getElementById('upscaleScale').value = 2;
+  }
+});
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+// Mode switching
+document.querySelectorAll('.tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelector('.tabs .active').classList.remove('active');
+    btn.classList.add('active');
+    mode = btn.dataset.mode;
+    updateVisibility();
+  });
+});
+
+function updateVisibility() {
+  const s = MODE_SECTIONS[mode] || {};
+  document.querySelectorAll('.sec-anchors').forEach(el => el.classList.toggle('hidden', !s.anchors));
+  document.querySelectorAll('.sec-video').forEach(el => el.classList.toggle('hidden', !s.video));
+  document.querySelectorAll('.sec-retake').forEach(el => el.classList.toggle('hidden', !s.retake));
+  document.querySelectorAll('.sec-extend').forEach(el => el.classList.toggle('hidden', !s.extend));
+  document.querySelectorAll('.sec-iclora').forEach(el => el.classList.toggle('hidden', !s.iclora));
+  document.querySelectorAll('.sec-lipdub').forEach(el => el.classList.toggle('hidden', !s.lipdub));
+  document.getElementById('cfgRow').classList.toggle('hidden', !s.cfg);
+  // Dentiste mode: hide normal settings, show batch UI
+  const isDentiste = mode === 'dentiste';
+  document.querySelectorAll('[data-for="dentiste"]').forEach(el => el.style.display = isDentiste ? '' : 'none');
+  document.getElementById('goBtn').style.display = isDentiste ? 'none' : '';
+  document.getElementById('dentisteBtn').style.display = isDentiste ? '' : 'none';
+  // Hide prompt/basic settings in dentiste mode
+  document.getElementById('prompt').parentElement.style.display = isDentiste ? 'none' : '';
+}
+updateVisibility();
+
+// Canvas helpers
+function showFrame(b64) {
+  const img = new Image();
+  img.onload = () => {
+    canvas.width = img.width; canvas.height = img.height;
+    ctx.drawImage(img, 0, 0);
+    canvas.style.display = 'block';
+    document.getElementById('ph').style.display = 'none';
+  };
+  img.src = 'data:image/png;base64,' + b64;
+}
+function startAnim(fps) {
+  stopAnim();
+  if (animFrames.length < 2) return;
+  animIdx = 0;
+  animTimer = setInterval(() => {
+    showFrame(animFrames[animIdx]);
+    animIdx = (animIdx + 1) % animFrames.length;
+  }, 1000 / fps);
+}
+function stopAnim() { if (animTimer) { clearInterval(animTimer); animTimer = null; } }
+
+// LoRAs
+async function addLora() {
+  const r = await window.pywebview.api.pick_lora();
+  if (!r) return;
+  if (loraList.some(l => l.path === r.path)) return;
+  loraList.push({ path: r.path, name: r.name, strength: 1.0, enabled: false });
+  renderLoras();
+}
+async function scanLoras() {
+  const list = await window.pywebview.api.scan_loras();
+  if (!list || !list.length) return;
+  for (const l of list) {
+    if (!loraList.some(x => x.path === l.path)) {
+      loraList.push({ path: l.path, name: l.name, strength: 1.0, enabled: false });
+    }
+  }
+  renderLoras();
+}
+function removeLora(i) { loraList.splice(i, 1); renderLoras(); }
+function renderLoras() {
+  const el = document.getElementById('loraList');
+  el.innerHTML = '';
+  loraList.forEach((l, i) => {
+    const d = document.createElement('div'); d.className = 'lora-item';
+    d.innerHTML =
+      `<input type="checkbox" ${l.enabled?'checked':''} onchange="loraList[${i}].enabled=this.checked">` +
+      `<span class="name" title="${l.path}">${l.name}</span>` +
+      `<input type="number" value="${l.strength}" step="0.1" min="0" max="3" title="Strength" onchange="loraList[${i}].strength=+this.value">` +
+      `<button class="rm" onclick="removeLora(${i})">×</button>`;
+    el.appendChild(d);
+  });
+}
+
+// Image anchors
+async function addAnchor() {
+  const r = await window.pywebview.api.pick_image();
+  if (!r) return;
+  anchors.push({ path: r.path, b64: r.b64, frameIdx: 0, strength: 1.0, binding: 'at' });
+  renderAnchors();
+}
+function removeAnchor(i) { anchors.splice(i, 1); renderAnchors(); }
+function renderAnchors() {
+  const el = document.getElementById('anchorList');
+  el.innerHTML = '';
+  anchors.forEach((a, i) => {
+    const d = document.createElement('div'); d.className = 'anchor-item';
+    d.innerHTML = `<img src="data:image/png;base64,${a.b64}">` +
+      `<select onchange="anchors[${i}].binding=this.value"><option value="at"${a.binding==='at'?' selected':''}>at</option><option value="replace"${a.binding==='replace'?' selected':''}>replace</option><option value="guide"${a.binding==='guide'?' selected':''}>guide</option><option value="last"${a.binding==='last'?' selected':''}>last</option></select>` +
+      `<input type="number" value="${a.frameIdx}" title="Frame index" onchange="anchors[${i}].frameIdx=+this.value" style="width:45px">` +
+      `<input type="number" value="${a.strength}" step="0.1" min="0" max="2" title="Strength" onchange="anchors[${i}].strength=+this.value" style="width:50px">` +
+      `<button class="rm" onclick="removeAnchor(${i})">×</button>`;
+    el.appendChild(d);
+  });
+}
+
+// Video conditioning (IC-LoRA)
+async function addVC() {
+  const r = await window.pywebview.api.pick_video();
+  if (!r) return;
+  vcList.push({ path: r.path, strength: 1.0 });
+  renderVC();
+}
+function removeVC(i) { vcList.splice(i, 1); renderVC(); }
+function renderVC() {
+  const el = document.getElementById('vcList');
+  el.innerHTML = '';
+  vcList.forEach((v, i) => {
+    const d = document.createElement('div'); d.className = 'vc-item';
+    d.innerHTML = `<span class="path" title="${v.path}">${v.path.split('/').pop()}</span>` +
+      `<input type="number" value="${v.strength}" step="0.1" min="0" max="2" title="Strength" onchange="vcList[${i}].strength=+this.value" style="width:50px">` +
+      `<button class="rm" onclick="removeVC(${i})">×</button>`;
+    el.appendChild(d);
+  });
+}
+
+// Source video
+async function pickVideo() {
+  const r = await window.pywebview.api.pick_video();
+  if (!r) return;
+  videoPath = r.path;
+  document.getElementById('videoPath').textContent = r.path.split('/').pop();
+}
+// LipDub reference
+async function pickLipRef() {
+  const r = await window.pywebview.api.pick_video();
+  if (!r) return;
+  lipRefPath = r.path;
+  document.getElementById('lipRefPath').textContent = r.path.split('/').pop();
+}
+
+// Generate
+async function generate() {
+  stopAnim(); animFrames = [];
+  const btn = document.getElementById('goBtn');
+  btn.disabled = true;
+  const statusEl = document.getElementById('statusText');
+  const timeEl = document.getElementById('timeText');
+  const fillEl = document.getElementById('progressFill');
+  statusEl.textContent = 'Starting...';
+  fillEl.style.width = '0%';
+  const t0 = Date.now();
+  const timer = setInterval(() => { timeEl.textContent = ((Date.now()-t0)/1000).toFixed(0)+'s'; }, 500);
+
+  let pollTimer = setInterval(async () => {
+    const r = await window.pywebview.api.get_preview();
+    if (r) {
+      if (r.status) statusEl.textContent = r.status;
+      if (r.progress !== undefined) fillEl.style.width = r.progress + '%';
+      if (r.b64) showFrame(r.b64);
+    }
+    // Check for preview anim
+    const pf = await window.pywebview.api.get_all_frames();
+    if (pf && pf.length > 2 && animFrames.length !== pf.length) {
+      animFrames = pf;
+      startAnim(Math.min(24, 30));
+    }
+  }, 600);
+
+  const params = {
+    mode,
+    prompt: document.getElementById('prompt').value,
+    negative_prompt: document.getElementById('negPrompt').value || null,
+    width: +document.getElementById('width').value,
+    height: +document.getElementById('height').value,
+    num_frames: +document.getElementById('frames').value,
+    fps: +document.getElementById('fps').value,
+    seed: +document.getElementById('seed').value,
+    stage1_steps: +document.getElementById('s1steps').value,
+    stage2_steps: +document.getElementById('s2steps').value,
+    cfg: +document.getElementById('cfg').value,
+    stg: +document.getElementById('stg').value,
+    rife_exp: +document.getElementById('rife').value,
+    anchors: anchors.map(a => ({path:a.path, frameIdx:a.frameIdx, strength:a.strength, binding:a.binding})),
+    video_path: videoPath,
+    retake_start: +document.getElementById('retakeStart').value,
+    retake_end: +document.getElementById('retakeEnd').value,
+    retake_steps: +document.getElementById('retakeSteps').value,
+    extend_frames: +document.getElementById('extendFrames').value,
+    iclora_pack: document.getElementById('icloraPack').value,
+    iclora_strength: +document.getElementById('icloraStr').value,
+    iclora_single: document.getElementById('icloraSingle').checked,
+    iclora_skip_s2: document.getElementById('icloraSkipS2').checked,
+    video_conditioning: vcList.map(v => ({path:v.path, strength:v.strength})),
+    lipdub_ref: lipRefPath,
+    lipdub_ref_strength: +document.getElementById('lipRefStr').value,
+    loras: loraList.filter(l => l.enabled).map(l => ({path:l.path, strength:l.strength})),
+    enable_teacache: document.getElementById('teacache').value === 'on',
+    teacache_thresh: +document.getElementById('teacacheThresh').value,
+    upscaler: document.getElementById('upscaler').value,
+    upscale_scale: +document.getElementById('upscaleScale').value,
+    upscale_tile: +document.getElementById('upscaleTile').value,
+  };
+
+  try {
+    const result = await window.pywebview.api.generate(params);
+    clearInterval(pollTimer); clearInterval(timer);
+    if (result.error) { statusEl.textContent = 'Error: ' + result.error; btn.disabled = false; return; }
+    const framesData = await window.pywebview.api.get_all_frames();
+    if (framesData && framesData.length > 0) {
+      animFrames = framesData;
+      fillEl.style.width = '100%';
+      statusEl.textContent = `Done: ${animFrames.length}f @ ${result.fps}fps — ${result.output}`;
+      timeEl.textContent = result.time + 's';
+      startAnim(Math.min(result.fps || 24, 30));
+    }
+  } catch (e) {
+    statusEl.textContent = 'Error: ' + e;
+    clearInterval(pollTimer); clearInterval(timer);
+  }
+  btn.disabled = false;
+}
+
+// Dentiste batch generation
+async function generateDentiste() {
+  const btn = document.getElementById('dentisteBtn');
+  btn.disabled = true;
+  btn.textContent = 'Génération en cours...';
+  const statusEl = document.getElementById('statusText');
+  const fillEl = document.getElementById('progressFill');
+  const timeEl = document.getElementById('timeText');
+  const t0 = Date.now();
+  const timer = setInterval(() => { timeEl.textContent = ((Date.now()-t0)/1000).toFixed(0)+'s'; }, 500);
+
+  const seed = +document.getElementById('dentisteSeed').value;
+  const autoDeploy = document.getElementById('dentisteAutoDeploy').value === 'yes';
+
+  let pollTimer = setInterval(async () => {
+    const r = await window.pywebview.api.get_preview();
+    if (r) {
+      if (r.status) statusEl.textContent = r.status;
+      if (r.progress !== undefined) fillEl.style.width = r.progress + '%';
+      if (r.b64) showFrame(r.b64);
+    }
+  }, 800);
+
+  try {
+    const result = await window.pywebview.api.generate_dentiste_batch({seed, auto_deploy: autoDeploy});
+    clearInterval(pollTimer); clearInterval(timer);
+    if (result.error) {
+      statusEl.textContent = 'Error: ' + result.error;
+    } else {
+      fillEl.style.width = '100%';
+      statusEl.textContent = result.message || 'Done!';
+      // Update list indicators
+      (result.completed || []).forEach(name => {
+        const el = document.querySelector(`[data-vid="${name}"] span`);
+        if (el) el.style.color = 'var(--green)';
+      });
+      (result.failed || []).forEach(name => {
+        const el = document.querySelector(`[data-vid="${name}"] span`);
+        if (el) el.style.color = 'var(--red)';
+      });
+    }
+  } catch(e) {
+    statusEl.textContent = 'Error: ' + e;
+    clearInterval(pollTimer); clearInterval(timer);
+  }
+  btn.disabled = false;
+  btn.textContent = 'Générer 6 Vidéos Dentiste';
+}
+
+window.addEventListener('pywebviewready', () => {
+  document.getElementById('ph').textContent = 'Configure settings and click Generate';
+});
+</script>
+</body>
+</html>
