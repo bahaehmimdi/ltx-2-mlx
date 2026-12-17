@@ -15,6 +15,7 @@ ap.add_argument("--height", type=int, default=704); ap.add_argument("--width", t
 ap.add_argument("--video", help="source tail to continue (8k+1 frames, size on the 64 grid); --seconds counts the NEW video")
 ap.add_argument("--anchor", help="video whose FIRST frame latent is shown to every chunk (identity reference)")
 ap.add_argument("--anchor-frame-idx", type=int, default=-8, help="pixel position of the reference, relative to the chunk start")
+ap.add_argument("--carry", type=int, default=4, help="latent frames handed to the next chunk (1 = only the last latent)")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -42,7 +43,8 @@ class _P(ExtendDistilledPipeline):
         self.dit.set_compute_dtype(mx.bfloat16)
 pipe = _P(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
 pre_encode(pipe, prompts)
-CARRY, CARRY_AUDIO = carry_latent_frames(), carry_audio_tokens(FPS)
+CARRY = a.carry
+CARRY_AUDIO = carry_audio_tokens(FPS, 8 * (CARRY - 1) + 1)
 target = int(round(a.seconds * FPS))
 video = audio = half_tail = None
 if a.anchor:
