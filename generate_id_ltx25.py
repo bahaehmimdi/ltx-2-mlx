@@ -16,6 +16,7 @@ ap.add_argument("--frames", type=int, default=121); ap.add_argument("--fps", typ
 ap.add_argument("--sampler", default="euler_ancestral_cfg_pp", choices=["euler", "euler_ancestral_cfg_pp"],
                 help="official IC-LoRA workflow: ancestral CFG++ at scale 1 with an empty negative prompt (two forwards per step)")
 ap.add_argument("--strength", type=float, default=1.0, help="IC-LoRA strength (0 = control run without the LoRA)")
+ap.add_argument("--exact-ref", action="store_true", help="encode every reference frame (more memory: short clips only)")
 a = ap.parse_args()
 from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
 from ltx25_common import pre_encode
@@ -39,7 +40,8 @@ class _P(ICLoraPipeline):
             extra = (video.shape[2] - 1) // 8 + 1 - lat.shape[2]
             return mx.concatenate([lat, mx.repeat(lat[:, :, -1:], extra, axis=2)], axis=2)
 
-        enc.encode = static_encode
+        if not a.exact_ref:
+            enc.encode = static_encode
 
 
 prompt = Path(a.prompt_file).expanduser().read_text().strip()
