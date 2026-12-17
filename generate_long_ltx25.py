@@ -16,7 +16,10 @@ ap.add_argument("--video", help="source tail to continue (8k+1 frames, size on t
 ap.add_argument("--anchor", help="video whose FIRST frame latent is shown to every chunk (identity reference)")
 ap.add_argument("--anchor-frame-idx", type=int, default=-8, help="pixel position of the reference, relative to the chunk start")
 ap.add_argument("--carry", type=int, default=4, help="latent frames handed to the next chunk (1 = only the last latent)")
-ap.add_argument("--lora", help="extra LoRA fused into both stages (e.g. motion)"); ap.add_argument("--lora-strength", type=float, default=1.0)
+ap.add_argument("--lora", action="append", default=[], help="extra LoRA fused into both stages (repeatable)"); ap.add_argument("--lora-strength", type=float, default=1.0)
+ap.add_argument("--ingredient", action="append", default=[], help="separate view of the character (image), repeatable")
+ap.add_argument("--ingredient-mode", default="guide", choices=["guide", "reference"],
+                help="guide: keyframe guide before the chunk; reference: IC-LoRA reference tokens (needs the Ingredients --lora)")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -29,11 +32,21 @@ from ltx_pipelines_mlx.extend_distilled import (ExtendDistilledPipeline, _Carry,
                                                 carry_latent_frames, fit_audio_latent)
 from ltx25_common import pre_encode
 from ltx_core_mlx.conditioning.types.keyframe_cond import VideoConditionByKeyframeIndex
+from ltx_core_mlx.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
+from ltx_core_mlx.utils.positions import compute_video_positions
+def ingredient_items(tokens, dims):
+    if a.ingredient_mode == "guide":  # each view at its own time, before the chunk
+        return [VideoConditionByKeyframeIndex(-8 * (k + 1), t, dims, a.fps) for k, t in enumerate(tokens)]
+    pos = compute_video_positions(1, dims[1], dims[2], frame_rate=a.fps)
+    return [VideoConditionByReferenceLatent(reference_latent=t, reference_positions=pos, downscale_factor=1, strength=1.0) for t in tokens]
+
+
 class _P(ExtendDistilledPipeline):
+    ing_half, ing_full = [], []  # one latent frame per separate view
     ref_half = ref_full = None  # patchified first-frame latent, appended as a keyframe guide (dropped before decoding)
     def _stage1_video_conditionings(self, dims):
         extra = [] if self.ref_half is None else [VideoConditionByKeyframeIndex(a.anchor_frame_idx, self.ref_half, dims, a.fps)]
-        return super()._stage1_video_conditionings(dims) + extra
+        return super()._stage1_video_conditionings(dims) + extra + ingredient_items(self.ing_half, dims)
     _emb = {}
     def _load_text_encoder(self): pass
     def _encode_text(self, p, **kw): return self._emb[p]
@@ -44,7 +57,7 @@ class _P(ExtendDistilledPipeline):
         self.dit.set_compute_dtype(mx.bfloat16)
 pipe = _P(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
 if a.lora:
-    pipe._pending_loras = [(os.path.expanduser(a.lora), a.lora_strength)]
+    pipe._pending_loras = [(os.path.expanduser(p), a.lora_strength) for p in a.lora]
 pre_encode(pipe, prompts)
 CARRY = a.carry
 CARRY_AUDIO = carry_audio_tokens(FPS, 8 * (CARRY - 1) + 1)
@@ -59,6 +72,15 @@ if a.anchor:
     full, half_ref = pipe.image_conditioner(_ref, free_after=True)
     pipe.ref_full = pipe.video_patchifier.patchify(full)[0]; pipe.ref_half = pipe.video_patchifier.patchify(half_ref)[0]
     mx.eval(pipe.ref_full, pipe.ref_half)
+if a.ingredient:
+    from ltx_core_mlx.utils.image import load_video_frames
+    from ltx_pipelines_mlx.retake import encode_video_tensor
+    def _views(enc):
+        return [(encode_video_tensor(enc, load_video_frames(p, a.height, a.width, 1)),
+                 encode_video_tensor(enc, load_video_frames(p, a.height // 2, a.width // 2, 1))) for p in a.ingredient]
+    for full, half_ref in pipe.image_conditioner(_views, free_after=True):
+        pipe.ing_full.append(pipe.video_patchifier.patchify(full)[0]); pipe.ing_half.append(pipe.video_patchifier.patchify(half_ref)[0])
+    mx.eval(*pipe.ing_full, *pipe.ing_half)
 if a.video:  # the source is encoded once per run (encoder freed afterwards), generated chunks are never re-encoded
     from ltx_core_mlx.utils.ffmpeg import probe_video_info
     from ltx_core_mlx.utils.image import load_video_frames
@@ -94,6 +116,7 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
         extra = [] if first else [_pin_prefix(pipe._carry.video_full, up.shape[3] * up.shape[4])]
         if pipe.ref_full is not None:
             extra.append(VideoConditionByKeyframeIndex(a.anchor_frame_idx, pipe.ref_full, (up.shape[2], up.shape[3], up.shape[4]), FPS))
+        extra += ingredient_items(pipe.ing_full, (up.shape[2], up.shape[3], up.shape[4]))
         new_v, new_a = pipe._stage2(stage1, up, num_frames=frames, frame_rate=FPS, seed=a.seed + i,
                                     stage2_steps=None, extra_conditionings=extra)
         pipe._carry = None
