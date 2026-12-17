@@ -16,6 +16,7 @@ ap.add_argument("--video", help="source tail to continue (8k+1 frames, size on t
 ap.add_argument("--anchor", help="video whose FIRST frame latent is shown to every chunk (identity reference)")
 ap.add_argument("--anchor-frame-idx", type=int, default=-8, help="pixel position of the reference, relative to the chunk start")
 ap.add_argument("--carry", type=int, default=4, help="latent frames handed to the next chunk (1 = only the last latent)")
+ap.add_argument("--lora", help="extra LoRA fused into both stages (e.g. motion)"); ap.add_argument("--lora-strength", type=float, default=1.0)
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -42,6 +43,8 @@ class _P(ExtendDistilledPipeline):
         if self.upsampler is None: self._load_upsampler()
         self.dit.set_compute_dtype(mx.bfloat16)
 pipe = _P(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
+if a.lora:
+    pipe._pending_loras = [(os.path.expanduser(a.lora), a.lora_strength)]
 pre_encode(pipe, prompts)
 CARRY = a.carry
 CARRY_AUDIO = carry_audio_tokens(FPS, 8 * (CARRY - 1) + 1)
