@@ -1,0 +1,35 @@
+"""LTX-2.5 (distilled, bf16, single Mac) identity test with IC-LoRA Ingredients: one new shot, single stage,
+conditioned on a static reference-sheet video (same size and frame count as the output)."""
+import argparse, os, sys
+from pathlib import Path
+os.environ.setdefault("LTX2_COMPUTE_DTYPE", "bfloat16")
+import mlx.core as mx
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "packages/ltx-core-mlx/src")); sys.path.insert(0, str(ROOT / "packages/ltx-pipelines-mlx/src"))
+HUB = Path.home() / ".cache/huggingface/hub"
+MODEL_DIR = sorted((HUB / "models--dgrauet--ltx-2.5-mlx/snapshots").glob("*"))[-1]
+LORA = sorted(HUB.glob("models--Lightricks--LTX-2.5-22b-IC-LoRA-Ingredients/snapshots/*/*.safetensors"))[-1]
+ap = argparse.ArgumentParser()
+ap.add_argument("--prompt-file", required=True); ap.add_argument("--sheet", required=True, help="static sheet video")
+ap.add_argument("--out", required=True); ap.add_argument("--height", type=int, default=768); ap.add_argument("--width", type=int, default=448)
+ap.add_argument("--frames", type=int, default=121); ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42)
+a = ap.parse_args()
+from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
+from ltx25_common import pre_encode
+
+
+class _P(ICLoraPipeline):
+    _emb = {}
+    def _load_text_encoder(self): pass
+    def _encode_text(self, p, **kw): return self._emb[p]
+    def load(self):
+        super().load()
+        self.dit.set_compute_dtype(mx.bfloat16)
+
+
+prompt = Path(a.prompt_file).expanduser().read_text().strip()
+pipe = _P(model_dir=str(MODEL_DIR), lora_paths=[(str(LORA), 1.0)], low_memory=True, low_ram_streaming=True)
+pre_encode(pipe, [prompt])
+pipe.generate_and_save(prompt, os.path.expanduser(a.out), [(os.path.expanduser(a.sheet), 1.0)], height=a.height,
+                       width=a.width, num_frames=a.frames, frame_rate=a.fps, seed=a.seed, single_stage=True)
+print(f"[id] Done - {a.out}", flush=True)
