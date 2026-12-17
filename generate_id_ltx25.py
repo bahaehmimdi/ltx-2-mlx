@@ -25,6 +25,18 @@ class _P(ICLoraPipeline):
     def load(self):
         super().load()
         self.dit.set_compute_dtype(mx.bfloat16)
+        enc = self.vae_encoder
+        full_encode = type(enc).encode
+
+        def static_encode(video):  # the sheet never moves: encode 17 frames, repeat the last latent
+            if video.shape[2] <= 17:
+                return full_encode(enc, video)
+            lat = full_encode(enc, video[:, :, :17])
+            mx.eval(lat)
+            extra = (video.shape[2] - 1) // 8 + 1 - lat.shape[2]
+            return mx.concatenate([lat, mx.repeat(lat[:, :, -1:], extra, axis=2)], axis=2)
+
+        enc.encode = static_encode
 
 
 prompt = Path(a.prompt_file).expanduser().read_text().strip()
