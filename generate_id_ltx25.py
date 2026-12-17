@@ -18,6 +18,7 @@ ap.add_argument("--sampler", default="euler_ancestral_cfg_pp", choices=["euler",
 ap.add_argument("--strength", type=float, default=1.0, help="IC-LoRA strength (0 = control run without the LoRA)")
 ap.add_argument("--exact-ref", action="store_true", help="encode every reference frame (more memory: short clips only)")
 ap.add_argument("--negative", default="", help="negative prompt (cfg_pp sampler only)")
+ap.add_argument("--lora", action="append", default=[], help="extra LoRA at strength 1 (e.g. motion), repeatable")
 a = ap.parse_args()
 from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
 from ltx25_common import pre_encode
@@ -46,7 +47,7 @@ class _P(ICLoraPipeline):
 
 
 prompt = Path(a.prompt_file).expanduser().read_text().strip()
-pipe = _P(model_dir=str(MODEL_DIR), lora_paths=[(str(LORA), a.strength)], low_memory=True, low_ram_streaming=True)
+pipe = _P(model_dir=str(MODEL_DIR), lora_paths=[(str(LORA), a.strength)] + [(os.path.expanduser(p), 1.0) for p in a.lora], low_memory=True, low_ram_streaming=True)
 cfg_pp = a.sampler != "euler"
 pre_encode(pipe, [prompt, a.negative] if cfg_pp else [prompt])
 pipe.generate_and_save(prompt, os.path.expanduser(a.out), [(os.path.expanduser(a.sheet), 1.0)], height=a.height,
