@@ -13,6 +13,8 @@ ap.add_argument("--prompt-file", action="append", required=True, help="one per c
 ap.add_argument("--seconds", type=float, required=True); ap.add_argument("--chunk-frames", type=int, default=240)
 ap.add_argument("--height", type=int, default=704); ap.add_argument("--width", type=int, default=1280)
 ap.add_argument("--video", help="source tail to continue (8k+1 frames, size on the 64 grid); --seconds counts the NEW video")
+ap.add_argument("--anchor", help="video whose FIRST frame latent is shown to every chunk (identity reference)")
+ap.add_argument("--anchor-frame-idx", type=int, default=-8, help="pixel position of the reference, relative to the chunk start")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -24,7 +26,12 @@ from ltx_core_mlx.utils.positions import compute_audio_token_count
 from ltx_pipelines_mlx.extend_distilled import (ExtendDistilledPipeline, _Carry, _pin_prefix, carry_audio_tokens,
                                                 carry_latent_frames, fit_audio_latent)
 from ltx25_common import pre_encode
+from ltx_core_mlx.conditioning.types.keyframe_cond import VideoConditionByKeyframeIndex
 class _P(ExtendDistilledPipeline):
+    ref_half = ref_full = None  # patchified first-frame latent, appended as a keyframe guide (dropped before decoding)
+    def _stage1_video_conditionings(self, dims):
+        extra = [] if self.ref_half is None else [VideoConditionByKeyframeIndex(a.anchor_frame_idx, self.ref_half, dims, a.fps)]
+        return super()._stage1_video_conditionings(dims) + extra
     _emb = {}
     def _load_text_encoder(self): pass
     def _encode_text(self, p, **kw): return self._emb[p]
@@ -38,6 +45,15 @@ pre_encode(pipe, prompts)
 CARRY, CARRY_AUDIO = carry_latent_frames(), carry_audio_tokens(FPS)
 target = int(round(a.seconds * FPS))
 video = audio = half_tail = None
+if a.anchor:
+    from ltx_core_mlx.utils.image import load_video_frames
+    from ltx_pipelines_mlx.retake import encode_video_tensor
+    def _ref(enc):
+        return (encode_video_tensor(enc, load_video_frames(a.anchor, a.height, a.width, 1)),
+                encode_video_tensor(enc, load_video_frames(a.anchor, a.height // 2, a.width // 2, 1)))
+    full, half_ref = pipe.image_conditioner(_ref, free_after=True)
+    pipe.ref_full = pipe.video_patchifier.patchify(full)[0]; pipe.ref_half = pipe.video_patchifier.patchify(half_ref)[0]
+    mx.eval(pipe.ref_full, pipe.ref_half)
 if a.video:  # the source is encoded once per run (encoder freed afterwards), generated chunks are never re-encoded
     from ltx_core_mlx.utils.ffmpeg import probe_video_info
     from ltx_core_mlx.utils.image import load_video_frames
@@ -71,6 +87,8 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
         half = pipe.video_patchifier.unpatchify(stage1.video_tokens, stage1.latent_dims)
         up = pipe._upsample_latent(half)
         extra = [] if first else [_pin_prefix(pipe._carry.video_full, up.shape[3] * up.shape[4])]
+        if pipe.ref_full is not None:
+            extra.append(VideoConditionByKeyframeIndex(a.anchor_frame_idx, pipe.ref_full, (up.shape[2], up.shape[3], up.shape[4]), FPS))
         new_v, new_a = pipe._stage2(stage1, up, num_frames=frames, frame_rate=FPS, seed=a.seed + i,
                                     stage2_steps=None, extra_conditionings=extra)
         pipe._carry = None
