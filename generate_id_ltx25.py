@@ -17,6 +17,7 @@ ap.add_argument("--sampler", default="euler_ancestral_cfg_pp", choices=["euler",
                 help="official IC-LoRA workflow: ancestral CFG++ at scale 1 with an empty negative prompt (two forwards per step)")
 ap.add_argument("--strength", type=float, default=1.0, help="IC-LoRA strength (0 = control run without the LoRA)")
 ap.add_argument("--exact-ref", action="store_true", help="encode every reference frame (more memory: short clips only)")
+ap.add_argument("--negative", default="", help="negative prompt (cfg_pp sampler only)")
 a = ap.parse_args()
 from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
 from ltx25_common import pre_encode
@@ -47,8 +48,8 @@ class _P(ICLoraPipeline):
 prompt = Path(a.prompt_file).expanduser().read_text().strip()
 pipe = _P(model_dir=str(MODEL_DIR), lora_paths=[(str(LORA), a.strength)], low_memory=True, low_ram_streaming=True)
 cfg_pp = a.sampler != "euler"
-pre_encode(pipe, [prompt, ""] if cfg_pp else [prompt])
+pre_encode(pipe, [prompt, a.negative] if cfg_pp else [prompt])
 pipe.generate_and_save(prompt, os.path.expanduser(a.out), [(os.path.expanduser(a.sheet), 1.0)], height=a.height,
                        width=a.width, num_frames=a.frames, frame_rate=a.fps, seed=a.seed, single_stage=True,
-                       sampler=a.sampler, negative_prompt="" if cfg_pp else None)
+                       sampler=a.sampler, negative_prompt=a.negative if cfg_pp else None)
 print(f"[id] Done - {a.out}", flush=True)
