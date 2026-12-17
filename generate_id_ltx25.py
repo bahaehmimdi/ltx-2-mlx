@@ -15,6 +15,7 @@ ap.add_argument("--out", required=True); ap.add_argument("--height", type=int, d
 ap.add_argument("--frames", type=int, default=121); ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42)
 ap.add_argument("--sampler", default="euler_ancestral_cfg_pp", choices=["euler", "euler_ancestral_cfg_pp"],
                 help="official IC-LoRA workflow: ancestral CFG++ at scale 1 with an empty negative prompt (two forwards per step)")
+ap.add_argument("--strength", type=float, default=1.0, help="IC-LoRA strength (0 = control run without the LoRA)")
 a = ap.parse_args()
 from ltx_pipelines_mlx.ic_lora import ICLoraPipeline
 from ltx25_common import pre_encode
@@ -42,7 +43,7 @@ class _P(ICLoraPipeline):
 
 
 prompt = Path(a.prompt_file).expanduser().read_text().strip()
-pipe = _P(model_dir=str(MODEL_DIR), lora_paths=[(str(LORA), 1.0)], low_memory=True, low_ram_streaming=True)
+pipe = _P(model_dir=str(MODEL_DIR), lora_paths=[(str(LORA), a.strength)], low_memory=True, low_ram_streaming=True)
 cfg_pp = a.sampler != "euler"
 pre_encode(pipe, [prompt, ""] if cfg_pp else [prompt])
 pipe.generate_and_save(prompt, os.path.expanduser(a.out), [(os.path.expanduser(a.sheet), 1.0)], height=a.height,
