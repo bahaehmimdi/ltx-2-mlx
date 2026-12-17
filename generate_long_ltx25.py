@@ -23,11 +23,7 @@ prompts = [Path(p).expanduser().read_text().strip() for p in a.prompt_file]
 from ltx_core_mlx.utils.positions import compute_audio_token_count
 from ltx_pipelines_mlx.extend_distilled import (ExtendDistilledPipeline, _Carry, _pin_prefix, carry_audio_tokens,
                                                 carry_latent_frames, fit_audio_latent)
-def pre_encode(pipe, prompts):  # LTX-2.5 encodes with the pack's own Gemma 4, freed before the DiT runs
-    pipe.prompt_encoder.load()
-    for p in prompts:
-        pipe._emb[p] = pipe.prompt_encoder.encode(p); mx.eval(*pipe._emb[p])
-    pipe.prompt_encoder.free(); mx.clear_cache()
+from ltx25_common import pre_encode
 class _P(ExtendDistilledPipeline):
     _emb = {}
     def _load_text_encoder(self): pass
