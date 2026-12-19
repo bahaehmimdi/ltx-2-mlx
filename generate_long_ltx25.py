@@ -14,6 +14,8 @@ ap.add_argument("--seconds", type=float, required=True); ap.add_argument("--chun
 ap.add_argument("--height", type=int, default=704); ap.add_argument("--width", type=int, default=1280)
 ap.add_argument("--video", help="source tail to continue (8k+1 frames, size on the 64 grid); --seconds counts the NEW video")
 ap.add_argument("--anchor", help="video whose FIRST frame latent is shown to every chunk (identity reference)")
+ap.add_argument("--end-anchor", help="video whose FIRST frame is shown as a keyframe at the END of every chunk (keeps framing/identity from drifting)")
+ap.add_argument("--end-strength", type=float, default=0.8)
 ap.add_argument("--anchor-frame-idx", type=int, default=-8, help="pixel position of the reference, relative to the chunk start")
 ap.add_argument("--carry", type=int, default=4, help="latent frames handed to the next chunk (1 = only the last latent)")
 ap.add_argument("--lora", action="append", default=[], help="extra LoRA fused into both stages (repeatable)"); ap.add_argument("--lora-strength", type=float, default=1.0)
@@ -43,9 +45,12 @@ def ingredient_items(tokens, dims):
 
 class _P(ExtendDistilledPipeline):
     ing_half, ing_full = [], []  # one latent frame per separate view
+    end_half = end_full = None  # patchified end-of-chunk keyframe
     ref_half = ref_full = None  # patchified first-frame latent, appended as a keyframe guide (dropped before decoding)
     def _stage1_video_conditionings(self, dims):
         extra = [] if self.ref_half is None else [VideoConditionByKeyframeIndex(a.anchor_frame_idx, self.ref_half, dims, a.fps)]
+        if self.end_half is not None:
+            extra.append(VideoConditionByKeyframeIndex(8 * (dims[0] - 1), self.end_half, dims, a.fps, strength=a.end_strength))
         return super()._stage1_video_conditionings(dims) + extra + ingredient_items(self.ing_half, dims)
     _emb = {}
     def _load_text_encoder(self): pass
@@ -72,6 +77,15 @@ if a.anchor:
     full, half_ref = pipe.image_conditioner(_ref, free_after=True)
     pipe.ref_full = pipe.video_patchifier.patchify(full)[0]; pipe.ref_half = pipe.video_patchifier.patchify(half_ref)[0]
     mx.eval(pipe.ref_full, pipe.ref_half)
+if a.end_anchor:
+    from ltx_core_mlx.utils.image import load_video_frames
+    from ltx_pipelines_mlx.retake import encode_video_tensor
+    def _end(enc):
+        return (encode_video_tensor(enc, load_video_frames(a.end_anchor, a.height, a.width, 1)),
+                encode_video_tensor(enc, load_video_frames(a.end_anchor, a.height // 2, a.width // 2, 1)))
+    efull, ehalf = pipe.image_conditioner(_end, free_after=True)
+    pipe.end_full = pipe.video_patchifier.patchify(efull)[0]; pipe.end_half = pipe.video_patchifier.patchify(ehalf)[0]
+    mx.eval(pipe.end_full, pipe.end_half)
 if a.ingredient:
     from ltx_core_mlx.utils.image import load_video_frames
     from ltx_pipelines_mlx.retake import encode_video_tensor
@@ -116,6 +130,8 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
         extra = [] if first else [_pin_prefix(pipe._carry.video_full, up.shape[3] * up.shape[4])]
         if pipe.ref_full is not None:
             extra.append(VideoConditionByKeyframeIndex(a.anchor_frame_idx, pipe.ref_full, (up.shape[2], up.shape[3], up.shape[4]), FPS))
+        if pipe.end_full is not None:
+            extra.append(VideoConditionByKeyframeIndex(8 * (up.shape[2] - 1), pipe.end_full, (up.shape[2], up.shape[3], up.shape[4]), FPS, strength=a.end_strength))
         extra += ingredient_items(pipe.ing_full, (up.shape[2], up.shape[3], up.shape[4]))
         new_v, new_a = pipe._stage2(stage1, up, num_frames=frames, frame_rate=FPS, seed=a.seed + i,
                                     stage2_steps=None, extra_conditionings=extra)
