@@ -82,7 +82,10 @@ class _P(ExtendDistilledPipeline):
         super().load()
         if self.vae_encoder is None: self._load_vae_encoder()
         if self.upsampler is None: self._load_upsampler()
-        self.dit.set_compute_dtype(mx.bfloat16)
+        from ltx_core_mlx.model.transformer.model import compute_dtype_from_env
+        _cd = compute_dtype_from_env()  # LTX2_COMPUTE_DTYPE (default bfloat16 via setdefault above); float32 -> leave the DiT in float32
+        if _cd is not None:
+            self.dit.set_compute_dtype(_cd)
 pipe = _P(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
 if a.lora:
     pipe._pending_loras = [(os.path.expanduser(p), a.lora_strength) for p in a.lora]

@@ -41,6 +41,11 @@ import pickle  # noqa: E402
 from block_server_stream import RemoteBlockLoader  # noqa: E402
 from ltx_core_mlx.loader.block_streaming import BlockStreamer  # noqa: E402
 
+import resource
+def mem(tag):
+    print(f"[mem] {tag}: MLX active {mx.get_active_memory() / 2**30:.2f} GB, cache {mx.get_cache_memory() / 2**30:.2f} GB, "
+          f"RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30:.2f} GB (peak)", file=sys.stderr, flush=True)
+mx.set_cache_limit(1 << 30)
 loader = RemoteBlockLoader(ip, args.port)
 LOCAL = {}  # idx -> [(name, kind, payload)] compressed, in this Mac's RAM
 st = {"dec_s": 0.0, "dec_n": 0, "rem_s": 0.0, "rem_n": 0, "enc_s": 0.0}
@@ -51,6 +56,7 @@ for _i in range(args.split):
     _, LOCAL[_i] = HS.from_blob(blob)
     del blob
     mx.clear_cache()
+mem("after fill")
 print(f"[huff] blocks 0-{args.split - 1} compressed in this Mac's RAM: {sum(HS.nbytes(e) for e in LOCAL.values()) / 2**30:.2f} GB "
       f"({time.time() - _t:.0f}s)", file=sys.stderr, flush=True)
 
@@ -65,9 +71,14 @@ def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=No
         st["rem_s"] += time.time() - t; st["rem_n"] += 1
     else:
         t = time.time()
-        weights = [(n, HS.decode_entry(k, p)) for n, k, p in LOCAL[idx]]
-        mx.eval([v for _, v in weights])
+        weights = []
+        for n, k, p in LOCAL[idx]:  # one tensor at a time: decoding a whole block in one graph piles up GBs of temporaries
+            w = HS.decode_entry(k, p)
+            mx.eval(w)
+            weights.append((n, w))
+        mx.clear_cache()
         st["dec_s"] += time.time() - t; st["dec_n"] += 1
+    if st["dec_n"] + st["rem_n"] in (1, 40, 200): mem(f"bind #{st['dec_n'] + st['rem_n']}")
     fused = [s for s in lora_sources or [] if s.fuse]
     unfused = [s for s in lora_sources or [] if not s.fuse]
     if fused:
