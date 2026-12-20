@@ -20,8 +20,10 @@ ap.add_argument("--anchor-frame-idx", type=int, default=-8, help="pixel position
 ap.add_argument("--carry", type=int, default=4, help="latent frames handed to the next chunk (1 = only the last latent)")
 ap.add_argument("--lora", action="append", default=[], help="extra LoRA fused into both stages (repeatable)"); ap.add_argument("--lora-strength", type=float, default=1.0)
 ap.add_argument("--ingredient", action="append", default=[], help="separate view of the character (image), repeatable")
-ap.add_argument("--ingredient-mode", default="guide", choices=["guide", "reference"],
+ap.add_argument("--ingredient-mode", default="guide", choices=["guide", "reference", "msr"],
                 help="guide: keyframe guide before the chunk; reference: IC-LoRA reference tokens (needs the Ingredients --lora)")
+ap.add_argument("--msr-slot", default=os.path.expanduser("~/models/licon_msr/msr_v2_slot.safetensors"), help="Licon MSR slot-embedding tensors (--ingredient-mode msr)")
+ap.add_argument("--msr-frames", type=int, default=25, help="reference image repeated into a still clip of this many frames (25 or 33)")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -36,7 +38,28 @@ from ltx25_common import pre_encode
 from ltx_core_mlx.conditioning.types.keyframe_cond import VideoConditionByKeyframeIndex
 from ltx_core_mlx.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
 from ltx_core_mlx.utils.positions import compute_video_positions
+_SLOT = None
+def msr_slot_embedding(slot_id):
+    """Licon MSR slot embedding (fourier_mlp): scalar slot_id/16 -> [x, sin(f*x), cos(f*x)] -> SiLU MLP -> 128 channels."""
+    global _SLOT
+    if _SLOT is None: _SLOT = {k: v.astype(mx.float32) for k, v in mx.load(a.msr_slot).items()}
+    x = mx.array(float(slot_id) / 16.0); ph = x * _SLOT["reference_slot_embedding.frequencies"]
+    feat = mx.concatenate([x.reshape(1), mx.sin(ph), mx.cos(ph)])
+    h = feat @ _SLOT["reference_slot_embedding.net.0.weight"].T + _SLOT["reference_slot_embedding.net.0.bias"]
+    h = h * mx.sigmoid(h)
+    return h @ _SLOT["reference_slot_embedding.net.2.weight"].T + _SLOT["reference_slot_embedding.net.2.bias"]
+def msr_items(tokens, dims):
+    n = len(tokens); out = []
+    for s_, t in enumerate(tokens, 1):
+        fr = t.shape[1] // (dims[1] * dims[2])  # latent frames of this reference
+        pos = compute_video_positions(fr, dims[1], dims[2], frame_rate=a.fps)
+        idx = mx.repeat(mx.arange(fr).astype(mx.float32), dims[1] * dims[2])  # temporal scale 1 (MSR), all before the target start
+        pos = mx.concatenate([((idx - fr - (n - s_)) / a.fps)[None, :, None], pos[:, :, 1:]], axis=2)
+        out.append(VideoConditionByReferenceLatent(reference_latent=t, reference_positions=pos, downscale_factor=1, strength=1.0))
+    return out
 def ingredient_items(tokens, dims):
+    if a.ingredient_mode == "msr":
+        return msr_items(tokens, dims)
     if a.ingredient_mode == "guide":  # each view at its own time, before the chunk
         return [VideoConditionByKeyframeIndex(-8 * (k + 1), t, dims, a.fps) for k, t in enumerate(tokens)]
     pos = compute_video_positions(1, dims[1], dims[2], frame_rate=a.fps)
@@ -89,10 +112,14 @@ if a.end_anchor:
 if a.ingredient:
     from ltx_core_mlx.utils.image import load_video_frames
     from ltx_pipelines_mlx.retake import encode_video_tensor
+    NR = a.msr_frames if a.ingredient_mode == "msr" else 1
+    def _clip(p, h, w): return mx.repeat(load_video_frames(p, h, w, 1), NR, axis=2) if NR > 1 else load_video_frames(p, h, w, 1)
     def _views(enc):
-        return [(encode_video_tensor(enc, load_video_frames(p, a.height, a.width, 1)),
-                 encode_video_tensor(enc, load_video_frames(p, a.height // 2, a.width // 2, 1))) for p in a.ingredient]
-    for full, half_ref in pipe.image_conditioner(_views, free_after=True):
+        return [(encode_video_tensor(enc, _clip(p, a.height, a.width)),
+                 encode_video_tensor(enc, _clip(p, a.height // 2, a.width // 2))) for p in a.ingredient]
+    for k_, (full, half_ref) in enumerate(pipe.image_conditioner(_views, free_after=True), 1):
+        if a.ingredient_mode == "msr":
+            e = msr_slot_embedding(k_).astype(full.dtype).reshape(1, -1, 1, 1, 1); full = full + e; half_ref = half_ref + e
         pipe.ing_full.append(pipe.video_patchifier.patchify(full)[0]); pipe.ing_half.append(pipe.video_patchifier.patchify(half_ref)[0])
     mx.eval(*pipe.ing_full, *pipe.ing_half)
 if a.video:  # the source is encoded once per run (encoder freed afterwards), generated chunks are never re-encoded
