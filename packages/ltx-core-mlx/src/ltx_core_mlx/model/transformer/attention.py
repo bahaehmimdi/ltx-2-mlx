@@ -167,7 +167,7 @@ class Attention(nn.Module):
         # in x² when activations are small. The matmuls above already ran in
         # compute_dtype (fp16); the norms use the safer bf16 range, then cast
         # back so the rest of the attention stays in compute_dtype.
-        if self.compute_dtype == mx.float16:
+        if self.compute_dtype is not None and self.compute_dtype == mx.float16:
             q = self.q_norm(q.astype(mx.bfloat16)).astype(mx.float16)
             k = self.k_norm(k.astype(mx.bfloat16)).astype(mx.float16)
         else:
@@ -231,7 +231,7 @@ class Attention(nn.Module):
         # since v1.6.0 (the gate used to be applied after the blend, to the bypassed values too).
         if self.to_gate_logits is not None:
             gate_logits = self.to_gate_logits(x)  # (B, N, num_heads)
-            if self.compute_dtype == mx.float16:
+            if self.compute_dtype is not None and self.compute_dtype == mx.float16:
                 gate = 2.0 * mx.sigmoid(gate_logits.astype(mx.bfloat16))
                 gate = gate.astype(mx.float16)
             else:

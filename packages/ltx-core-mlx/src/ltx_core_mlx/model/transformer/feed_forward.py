@@ -42,7 +42,7 @@ class FeedForward(nn.Module):
             x = x.astype(self.compute_dtype)
         h = self.proj_in(x)
         # GELU tanh approx overflows fp16 for |h| > ~11; compute in bf16.
-        if self.compute_dtype == mx.float16:
+        if self.compute_dtype is not None and self.compute_dtype == mx.float16:
             h = nn.gelu_approx(h.astype(mx.bfloat16)).astype(mx.float16)
         else:
             h = nn.gelu_approx(h)
