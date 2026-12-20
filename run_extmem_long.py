@@ -11,6 +11,7 @@ ap = argparse.ArgumentParser(allow_abbrev=False)
 ap.add_argument("--first", type=int, default=24)
 ap.add_argument("--host", default="drawthings-mac")
 ap.add_argument("--port", type=int, default=9852)
+ap.add_argument("--ram-blocks", type=int, default=9, help="blocks the remote keeps in its RAM")
 ap.add_argument("--pack", default="e378b7e1b50fcb1795fce74219b40bb0b1ede1e2")
 args, rest = ap.parse_known_args()
 if rest and rest[0] == "--":
@@ -19,7 +20,7 @@ if rest and rest[0] == "--":
 ip = next(l.split()[1] for l in subprocess.run(["ssh", "-G", args.host], capture_output=True, text=True).stdout.splitlines()
           if l.startswith("hostname "))
 srv = subprocess.Popen(["ssh", "-o", "BatchMode=yes", args.host,
-                        f"cd ~/ltx25-split && exec python3 -u block_dir_server.py --dir ~/ltx25-split/blocks/{args.pack}/transformer-distilled --bind {ip} --port {args.port}"])
+                        f"cd ~/ltx25-split && exec python3 -u block_dir_server.py --dir ~/ltx25-split/blocks/{args.pack}/transformer-distilled --bind {ip} --port {args.port} --ram-blocks {args.ram_blocks}"])
 time.sleep(4)
 
 import mlx.core as mx  # noqa: E402
