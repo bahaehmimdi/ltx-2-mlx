@@ -10,7 +10,7 @@ import argparse, os, runpy, socket, subprocess, sys, time
 SPLIT_DIR = os.path.expanduser("~/ltxv-duo/ltx25_split")
 sys.path.insert(0, SPLIT_DIR)
 ap = argparse.ArgumentParser(allow_abbrev=False)
-ap.add_argument("--stream-from", type=int, default=None, help="second Mac: blocks from this index are read from ITS SSD (read-only, prefetched one block ahead) instead of held in RAM")
+ap.add_argument("--ssd-from", type=int, default=None, help="blocks from this index are read from THIS Mac's SSD (original bf16 safetensors, read-only, next block prefetched during compute): no link hop, no write")
 ap.add_argument("--split", type=int, default=33, help="first block held by the second Mac")
 ap.add_argument("--host", default="drawthings-mac")
 ap.add_argument("--port", type=int, default=9852)
@@ -24,8 +24,7 @@ ip = next(l.split()[1] for l in subprocess.run(["ssh", "-G", args.host], capture
 subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_server.py; pkill -f block_dir_server.py; sudo -n purge"])
 srv = subprocess.Popen(["ssh", "-o", "BatchMode=yes", args.host,
                         f"cd ~/ltx25-split && PYTHONPATH=. exec venv/bin/python -u block_huff_server.py "
-                        f"--dir ~/ltx25-split/huff --first {args.split} --last 47 "
-                        + (f"--stream-from {args.stream_from} " if args.stream_from is not None else "") +
+                        f"--dir ~/ltx25-split/huff --first {args.split} --last {(args.ssd_from if args.ssd_from is not None else 48) - 1} "
                         f"--bind {ip} --port {args.port}"])
 t0 = time.time()
 while True:  # the server listens once every block is compressed in its RAM
@@ -50,7 +49,7 @@ def mem(tag):
 mx.set_cache_limit(1 << 30)
 loader = RemoteBlockLoader(ip, args.port)
 LOCAL = {}  # idx -> [(name, kind, payload)] compressed, in this Mac's RAM
-st = {"dec_s": 0.0, "dec_n": 0, "rem_s": 0.0, "rem_n": 0, "enc_s": 0.0}
+st = {"ssd_s": 0.0, "ssd_n": 0, "dec_s": 0.0, "dec_n": 0, "rem_s": 0.0, "rem_n": 0, "enc_s": 0.0}
 _t = time.time()
 for _i in range(args.split):
     blob = subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, f"cat ~/ltx25-split/huff/block_{_i}.huff.pkl"],
@@ -62,11 +61,42 @@ mem("after fill")
 print(f"[huff] blocks 0-{args.split - 1} compressed in this Mac's RAM: {sum(HS.nbytes(e) for e in LOCAL.values()) / 2**30:.2f} GB "
       f"({time.time() - _t:.0f}s)", file=sys.stderr, flush=True)
 
+import json as _json, struct as _struct, threading as _th
+_OFFS = {}  # block idx -> [(path, start, end)] byte ranges in the safetensors (for read-ahead)
+def _offsets(streamer):
+    for path in streamer._weight_paths:
+        with open(path, "rb") as f:
+            n = _struct.unpack("<Q", f.read(8))[0]; hdr = _json.loads(f.read(n))
+        for fk, pn in [x for v in streamer._block_key_map.values() for x in v]:
+            if fk in hdr:
+                i = int(fk[len(streamer._block_prefix):].split(".")[0])
+                a, b = hdr[fk]["data_offsets"]; _OFFS.setdefault(i, []).append((path, 8 + n + a, 8 + n + b))
+def _readahead(idx):
+    def run():
+        for path, a, b in _OFFS.get(idx, []):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                while a < b:
+                    c = os.pread(fd, min(32 << 20, b - a), a); a += len(c) or (b - a)
+            finally:
+                os.close(fd)
+    _th.Thread(target=run, daemon=True).start()
+
 def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=None):
+    if args.ssd_from is not None:
+        if not _OFFS: _offsets(self)
+        if idx + 1 >= args.ssd_from and idx + 1 <= 47: _readahead(idx + 1)  # next SSD block is read while this one computes
     if evict_previous is not None and evict_previous in self._block_key_map:
         for full_key, _ in self._block_key_map[evict_previous]:
             self._weights.pop(full_key, None)
-    if idx >= args.split:
+    if args.ssd_from is not None and idx >= args.ssd_from:
+        t = time.time()
+        if self._block_key_map[idx][0][0] not in self._weights:
+            self._weights = self._reload_dict()
+        weights = [(pn, self._weights[fk]) for fk, pn in self._block_key_map[idx]]
+        mx.eval([w for _, w in weights])
+        st["ssd_s"] += time.time() - t; st["ssd_n"] += 1
+    elif idx >= args.split:
         t = time.time()
         weights = loader.load_block(idx)  # decoded on the second Mac's GPU, sent over Thunderbolt
         mx.eval([v for _, v in weights])
@@ -99,6 +129,6 @@ try:
     runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "generate_long_ltx25.py"), run_name="__main__")
 finally:
     print(f"[lossless] local: {st['dec_n']} decodes {st['dec_s']:.0f}s ; remote: "
-          f"{st['rem_n']} blocks {st['rem_s']:.0f}s; local blocks held compressed: {len(LOCAL)}", file=sys.stderr, flush=True)
+          f"{st['rem_n']} blocks {st['rem_s']:.0f}s; ssd: {st['ssd_n']} blocks {st['ssd_s']:.0f}s; local blocks held compressed: {len(LOCAL)}", file=sys.stderr, flush=True)
     srv.terminate()
     subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_server.py"])
