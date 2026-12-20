@@ -10,6 +10,7 @@ import argparse, os, runpy, socket, subprocess, sys, time
 SPLIT_DIR = os.path.expanduser("~/ltxv-duo/ltx25_split")
 sys.path.insert(0, SPLIT_DIR)
 ap = argparse.ArgumentParser(allow_abbrev=False)
+ap.add_argument("--stream-from", type=int, default=None, help="second Mac: blocks from this index are read from ITS SSD (read-only, prefetched one block ahead) instead of held in RAM")
 ap.add_argument("--split", type=int, default=33, help="first block held by the second Mac")
 ap.add_argument("--host", default="drawthings-mac")
 ap.add_argument("--port", type=int, default=9852)
@@ -24,6 +25,7 @@ subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_se
 srv = subprocess.Popen(["ssh", "-o", "BatchMode=yes", args.host,
                         f"cd ~/ltx25-split && PYTHONPATH=. exec venv/bin/python -u block_huff_server.py "
                         f"--dir ~/ltx25-split/huff --first {args.split} --last 47 "
+                        + (f"--stream-from {args.stream_from} " if args.stream_from is not None else "") +
                         f"--bind {ip} --port {args.port}"])
 t0 = time.time()
 while True:  # the server listens once every block is compressed in its RAM
