@@ -26,6 +26,8 @@ ap.add_argument("--no-decode", action="store_true", help="stop once every chunk 
 ap.add_argument("--msr-slot", default=os.path.expanduser("~/models/licon_msr/msr_v2_slot.safetensors"), help="Licon MSR slot-embedding tensors (--ingredient-mode msr)")
 ap.add_argument("--msr-frames", type=int, default=25, help="reference image repeated into a still clip of this many frames (25 or 33)")
 ap.add_argument("--stage1-steps", type=int, default=None, help="stage 1 denoising steps (default: full distilled table = 8)"); ap.add_argument("--stage2-steps", type=int, default=None, help="stage 2 steps (default 3; fewer = faster, keeps the tail of the schedule)")
+ap.add_argument("--phase", type=int, default=0, choices=[0, 1, 2], help="0 = stage 1+2 per chunk; 1 = stage 1 only, tokens stored in s1_NNN.safetensors (to check before spending time on stage 2); 2 = stage 2 from those files")
+ap.add_argument("--s1-dir", default=None, help="phase 2: directory holding the s1_NNN.safetensors written by --phase 1 (the phase-1 work dir)")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -148,7 +150,10 @@ if a.video:  # the source is encoded once per run (encoder freed afterwards), ge
 i = 0
 while video is None or 1 + 8 * (video.shape[2] - 1) < target:
     ck = work / f"chunk_{i:03d}.safetensors"
-    if ck.exists():
+    s1f = Path(a.s1_dir or work) / f"s1_{i:03d}.safetensors"
+    if a.phase == 1 and s1f.exists():
+        d = mx.load(str(s1f)); new_v, new_a, half_tail = d["half_view"], d["audio_view"], d["half_tail"]
+    elif a.phase != 1 and ck.exists():
         d = mx.load(str(ck)); new_v, new_a, half_tail = d["video"], d["audio"], d["half_tail"]
     else:
         t0 = time.time(); prompt = prompts[min(i, len(prompts) - 1)]
@@ -158,24 +163,38 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
             video_half=pipe.video_patchifier.patchify(half_tail)[0],
             video_full=pipe.video_patchifier.patchify(video[:, :, -CARRY:])[0],
             audio=pipe.audio_patchifier.patchify(audio)[0][:, -CARRY_AUDIO:, :], latent_frames=CARRY)
+        res = None
+        if a.phase == 2:
+            from types import SimpleNamespace
+            d1 = mx.load(str(s1f))
+            res = SimpleNamespace(video_tokens=d1["video_tokens"], audio_tokens=d1["audio_tokens"], generated_keyframes=None,
+                                  latent_dims=tuple(int(x) for x in d1["dims"].tolist()))
         stage1, frames, _, _ = pipe._stage1(prompt, a.height, a.width, frames, frame_rate=FPS, seed=a.seed + i,
                                             stage1_steps=a.stage1_steps, image=None, images=None, prompt_relay=None,
-                                            generated_keyframes=0, enable_teacache=False)
+                                            generated_keyframes=0, enable_teacache=False, resume=res)
         half = pipe.video_patchifier.unpatchify(stage1.video_tokens, stage1.latent_dims)
-        up = pipe._upsample_latent(half)
-        extra = [] if first else [_pin_prefix(pipe._carry.video_full, up.shape[3] * up.shape[4])]
-        if pipe.ref_full is not None:
-            extra.append(VideoConditionByKeyframeIndex(a.anchor_frame_idx, pipe.ref_full, (up.shape[2], up.shape[3], up.shape[4]), FPS))
-        if pipe.end_full is not None:
-            extra.append(VideoConditionByKeyframeIndex(8 * (up.shape[2] - 1), pipe.end_full, (up.shape[2], up.shape[3], up.shape[4]), FPS, strength=a.end_strength))
-        extra += ingredient_items(pipe.ing_full, (up.shape[2], up.shape[3], up.shape[4]))
-        new_v, new_a = pipe._stage2(stage1, up, num_frames=frames, frame_rate=FPS, seed=a.seed + i,
-                                    stage2_steps=a.stage2_steps, extra_conditionings=extra)
+        if a.phase == 1:  # stage 1 only: half-res latents stand in for the video (preview + carry bookkeeping)
+            new_v = half; new_a = pipe.audio_patchifier.unpatchify(stage1.audio_tokens)
+        else:
+            up = pipe._upsample_latent(half)
+            extra = [] if first else [_pin_prefix(pipe._carry.video_full, up.shape[3] * up.shape[4])]
+            if pipe.ref_full is not None:
+                extra.append(VideoConditionByKeyframeIndex(a.anchor_frame_idx, pipe.ref_full, (up.shape[2], up.shape[3], up.shape[4]), FPS))
+            if pipe.end_full is not None:
+                extra.append(VideoConditionByKeyframeIndex(8 * (up.shape[2] - 1), pipe.end_full, (up.shape[2], up.shape[3], up.shape[4]), FPS, strength=a.end_strength))
+            extra += ingredient_items(pipe.ing_full, (up.shape[2], up.shape[3], up.shape[4]))
+            new_v, new_a = pipe._stage2(stage1, up, num_frames=frames, frame_rate=FPS, seed=a.seed + i,
+                                        stage2_steps=a.stage2_steps, extra_conditionings=extra)
         pipe._carry = None
         half_tail = half[:, :, -CARRY:]
         if not first:
             new_v, new_a = new_v[:, :, CARRY:], new_a[:, :, CARRY_AUDIO:]
         mx.eval(new_v, new_a, half_tail)
+        if a.phase == 1:
+            mx.eval(stage1.video_tokens, stage1.audio_tokens)
+            mx.save_safetensors(str(s1f).replace(".safetensors", ".part.safetensors"), {"video_tokens": stage1.video_tokens, "audio_tokens": stage1.audio_tokens,
+                                "dims": mx.array(list(stage1.latent_dims)), "half_view": new_v, "audio_view": new_a, "half_tail": half_tail})
+            os.rename(str(s1f).replace(".safetensors", ".part.safetensors"), str(s1f))
         tmp = work / f"chunk_{i:03d}.part.safetensors"
         mx.save_safetensors(str(tmp), {"video": new_v, "audio": new_a, "half_tail": half_tail}); tmp.rename(ck)
         print(f"[long] chunk {i} done in {time.time()-t0:.0f}s", flush=True)
@@ -184,6 +203,8 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
     audio = fit_audio_latent(audio, compute_audio_token_count(1 + 8 * (video.shape[2] - 1), frame_rate=FPS))
     mx.eval(video, audio)
     i += 1
+if a.phase == 1:
+    print(f"[long] phase 1 done: stage-1 tokens s1_NNN + half-res preview chunks in {work}; check, then --phase 2 --s1-dir {work}", flush=True); sys.exit(0)
 if a.no_decode:
     print(f"[long] --no-decode: {1 + 8 * (video.shape[2] - 1)} frames of latents saved in {work}; decode them from disk", flush=True); sys.exit(0)
 print(f"[long] decoding {1 + 8 * (video.shape[2] - 1)} frames", flush=True)

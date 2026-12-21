@@ -8,22 +8,25 @@ while generating. Decoded weights are bit-identical to the originals, LoRA fusio
 """
 import argparse, os, runpy, socket, subprocess, sys, time
 SPLIT_DIR = os.path.expanduser("~/ltxv-duo/ltx25_split")
+if not os.path.isdir(SPLIT_DIR): SPLIT_DIR = os.path.expanduser("~/ltx25-split")  # the 16 GB Mac keeps huff_store.py there
 sys.path.insert(0, SPLIT_DIR)
 ap = argparse.ArgumentParser(allow_abbrev=False)
 ap.add_argument("--ssd-from", type=int, default=None, help="blocks from this index are read from THIS Mac's SSD (original bf16 safetensors, read-only, next block prefetched during compute): no link hop, no write")
 ap.add_argument("--purge-step", action="store_true", help="sudo -n purge at the start of every forward (block 0): frees file cache before the GPU working set jumps at the stage-2 transition")
 ap.add_argument("--solo", action="store_true", help="autonomous Mac: no second Mac, every block is read from THIS Mac's SSD (original bf16 safetensors, read-only, next block read ahead while this one computes)")
+ap.add_argument("--huff-local", default=None, help="with --solo --ssd-from N: blocks [0,N) are lossless-compressed files in this directory on THIS Mac's SSD (block_i.huff.pkl, read-only, next one read ahead), decoded on the GPU; blocks [N,47] come from this Mac's block files (transformer-distilled-blocks/)")
 ap.add_argument("--split", type=int, default=33, help="first block held by the second Mac")
 ap.add_argument("--host", default="drawthings-mac")
 ap.add_argument("--port", type=int, default=9852)
 ap.add_argument("--pack", default="e378b7e1b50fcb1795fce74219b40bb0b1ede1e2")
 args, rest = ap.parse_known_args()
 if args.solo:
-    args.split, args.ssd_from = 0, 0
+    args.split = 0
+    if args.ssd_from is None: args.ssd_from = 0
 if rest and rest[0] == "--":
     rest = rest[1:]
 
-ip = next(l.split()[1] for l in subprocess.run(["ssh", "-G", args.host], capture_output=True, text=True).stdout.splitlines()
+ip = None if args.solo else next(l.split()[1] for l in subprocess.run(["ssh", "-G", args.host], capture_output=True, text=True).stdout.splitlines()
           if l.startswith("hostname "))
 srv = None
 if not args.solo:
@@ -58,11 +61,17 @@ loader2 = RemoteBlockLoader(ip, args.port) if not args.solo else None  # second 
 REMOTE_END = args.ssd_from if args.ssd_from is not None else 48
 _PF, _PFT = {}, {}
 def _prefetch(i):
-    if i in _PFT or not (args.split <= i < REMOTE_END): return
+    if args.solo or i in _PFT or not (args.split <= i < REMOTE_END): return
     def w():
         try: _PF[i] = ("ok", loader2.fetch(i))
         except Exception as e: _PF[i] = ("err", e)
     _PFT[i] = _th.Thread(target=w, daemon=True); _PFT[i].start()
+_HB, _HBT = {}, {}
+def _huff_ahead(i):
+    if not args.huff_local or i in _HBT or not (0 <= i < args.ssd_from): return
+    def w():
+        with open(os.path.join(os.path.expanduser(args.huff_local), f"block_{i}.huff.pkl"), "rb") as f: _HB[i] = f.read()  # bytes only, no MLX in the thread
+    _HBT[i] = _th.Thread(target=w, daemon=True); _HBT[i].start()
 LOCAL = {}  # idx -> [(name, kind, payload)] compressed, in this Mac's RAM
 st = {"ssd_s": 0.0, "ssd_n": 0, "dec_s": 0.0, "dec_n": 0, "rem_s": 0.0, "rem_n": 0, "enc_s": 0.0}
 _t = time.time()
@@ -99,6 +108,7 @@ def _readahead(idx):
 def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=None):
     if args.purge_step and idx == 0:
         mx.clear_cache(); subprocess.run(["sudo", "-n", "purge"], capture_output=True)
+    _huff_ahead(idx + 1)
     _prefetch(idx + 1)  # next remote block travels while this one is bound and computed
     if args.ssd_from is not None:
         if not _OFFS: _offsets(self)
@@ -113,6 +123,15 @@ def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=No
         weights = [(pn, self._weights[fk]) for fk, pn in self._block_key_map[idx]]
         mx.eval([w for _, w in weights])
         st["ssd_s"] += time.time() - t; st["ssd_n"] += 1
+    elif args.huff_local and idx < args.ssd_from:
+        t = time.time()
+        _huff_ahead(idx); _HBT.pop(idx).join(); blob = _HB.pop(idx)
+        _, ent = HS.from_blob(blob); del blob
+        weights = []
+        for n, k, p in ent:
+            w = HS.decode_entry(k, p); mx.eval(w); weights.append((n, w))
+        del ent; mx.clear_cache()
+        st["dec_s"] += time.time() - t; st["dec_n"] += 1
     elif idx >= args.split:
         t = time.time()
         if idx in _PFT:  # already received (or arriving) in the background
@@ -145,6 +164,17 @@ def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=No
         weights = [(n, w.astype(cast_dtype) if n.startswith(prefixes) and w.dtype in floats else w) for n, w in weights]
     block.load_weights(weights, strict=True)
 
+if args.huff_local:  # the SSD block dir only has [ssd_from, 47]: declare the others (same parameter names) so block_count is 48
+    _bs_init0 = BlockStreamer.__init__
+    def _bs_init_all(self, weight_paths, block_prefix):
+        import glob as _g
+        wp = [weight_paths] if isinstance(weight_paths, (str, os.PathLike)) else list(weight_paths)
+        extra = sorted(_g.glob(os.path.join(os.path.dirname(str(wp[0])), os.path.splitext(os.path.basename(str(wp[0])))[0] + "-blocks", "block_*.safetensors")))
+        _bs_init0(self, wp + [x for x in extra if x not in map(str, wp)], block_prefix)
+        lo = min(self._block_key_map); tpl = self._block_key_map[lo]
+        for j in range(0, lo):
+            self._block_key_map[j] = [(fk.replace(f"{block_prefix}{lo}.", f"{block_prefix}{j}."), pn) for fk, pn in tpl]
+    BlockStreamer.__init__ = _bs_init_all
 BlockStreamer.bind = bind
 sys.argv = ["generate_long_ltx25.py", *rest]
 try:
