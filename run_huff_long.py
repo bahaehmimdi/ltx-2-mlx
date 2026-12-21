@@ -11,6 +11,7 @@ SPLIT_DIR = os.path.expanduser("~/ltxv-duo/ltx25_split")
 sys.path.insert(0, SPLIT_DIR)
 ap = argparse.ArgumentParser(allow_abbrev=False)
 ap.add_argument("--ssd-from", type=int, default=None, help="blocks from this index are read from THIS Mac's SSD (original bf16 safetensors, read-only, next block prefetched during compute): no link hop, no write")
+ap.add_argument("--purge-step", action="store_true", help="sudo -n purge at the start of every forward (block 0): frees file cache before the GPU working set jumps at the stage-2 transition")
 ap.add_argument("--split", type=int, default=33, help="first block held by the second Mac")
 ap.add_argument("--host", default="drawthings-mac")
 ap.add_argument("--port", type=int, default=9852)
@@ -42,12 +43,21 @@ import pickle  # noqa: E402
 from block_server_stream import RemoteBlockLoader  # noqa: E402
 from ltx_core_mlx.loader.block_streaming import BlockStreamer  # noqa: E402
 
-import resource
+import resource, json as _json, struct as _struct, threading as _th
 def mem(tag):
     print(f"[mem] {tag}: MLX active {mx.get_active_memory() / 2**30:.2f} GB, cache {mx.get_cache_memory() / 2**30:.2f} GB, "
           f"RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30:.2f} GB (peak)", file=sys.stderr, flush=True)
 mx.set_cache_limit(1 << 30)
 loader = RemoteBlockLoader(ip, args.port)
+loader2 = RemoteBlockLoader(ip, args.port)  # second socket: receives the NEXT remote block while this one computes (network only, no MLX in the thread)
+REMOTE_END = args.ssd_from if args.ssd_from is not None else 48
+_PF, _PFT = {}, {}
+def _prefetch(i):
+    if i in _PFT or not (args.split <= i < REMOTE_END): return
+    def w():
+        try: _PF[i] = ("ok", loader2.fetch(i))
+        except Exception as e: _PF[i] = ("err", e)
+    _PFT[i] = _th.Thread(target=w, daemon=True); _PFT[i].start()
 LOCAL = {}  # idx -> [(name, kind, payload)] compressed, in this Mac's RAM
 st = {"ssd_s": 0.0, "ssd_n": 0, "dec_s": 0.0, "dec_n": 0, "rem_s": 0.0, "rem_n": 0, "enc_s": 0.0}
 _t = time.time()
@@ -61,7 +71,6 @@ mem("after fill")
 print(f"[huff] blocks 0-{args.split - 1} compressed in this Mac's RAM: {sum(HS.nbytes(e) for e in LOCAL.values()) / 2**30:.2f} GB "
       f"({time.time() - _t:.0f}s)", file=sys.stderr, flush=True)
 
-import json as _json, struct as _struct, threading as _th
 _OFFS = {}  # block idx -> [(path, start, end)] byte ranges in the safetensors (for read-ahead)
 def _offsets(streamer):
     for path in streamer._weight_paths:
@@ -83,6 +92,9 @@ def _readahead(idx):
     _th.Thread(target=run, daemon=True).start()
 
 def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=None):
+    if args.purge_step and idx == 0:
+        mx.clear_cache(); subprocess.run(["sudo", "-n", "purge"], capture_output=True)
+    _prefetch(idx + 1)  # next remote block travels while this one is bound and computed
     if args.ssd_from is not None:
         if not _OFFS: _offsets(self)
         if idx + 1 >= args.ssd_from and idx + 1 <= 47: _readahead(idx + 1)  # next SSD block is read while this one computes
@@ -98,7 +110,12 @@ def bind(self, block, idx, evict_previous=None, lora_sources=None, cast_dtype=No
         st["ssd_s"] += time.time() - t; st["ssd_n"] += 1
     elif idx >= args.split:
         t = time.time()
-        weights = loader.load_block(idx)  # decoded on the second Mac's GPU, sent over Thunderbolt
+        if idx in _PFT:  # already received (or arriving) in the background
+            _PFT.pop(idx).join(); kind, buf = _PF.pop(idx)
+            weights = loader.parse(idx, buf) if kind == "ok" else loader.load_block(idx)
+            del buf
+        else:
+            weights = loader.load_block(idx)  # decoded on the second Mac's GPU, sent over Thunderbolt
         mx.eval([v for _, v in weights])
         st["rem_s"] += time.time() - t; st["rem_n"] += 1
     else:

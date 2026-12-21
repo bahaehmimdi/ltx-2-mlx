@@ -22,6 +22,7 @@ ap.add_argument("--lora", action="append", default=[], help="extra LoRA fused in
 ap.add_argument("--ingredient", action="append", default=[], help="separate view of the character (image), repeatable")
 ap.add_argument("--ingredient-mode", default="guide", choices=["guide", "reference", "msr"],
                 help="guide: keyframe guide before the chunk; reference: IC-LoRA reference tokens (needs the Ingredients --lora)")
+ap.add_argument("--no-decode", action="store_true", help="stop once every chunk latent is saved in --work-dir (decode later from disk, e.g. decode_chunks_diff.py)")
 ap.add_argument("--msr-slot", default=os.path.expanduser("~/models/licon_msr/msr_v2_slot.safetensors"), help="Licon MSR slot-embedding tensors (--ingredient-mode msr)")
 ap.add_argument("--msr-frames", type=int, default=25, help="reference image repeated into a still clip of this many frames (25 or 33)")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
@@ -178,6 +179,8 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
     audio = fit_audio_latent(audio, compute_audio_token_count(1 + 8 * (video.shape[2] - 1), frame_rate=FPS))
     mx.eval(video, audio)
     i += 1
+if a.no_decode:
+    print(f"[long] --no-decode: {1 + 8 * (video.shape[2] - 1)} frames of latents saved in {work}; decode them from disk", flush=True); sys.exit(0)
 print(f"[long] decoding {1 + 8 * (video.shape[2] - 1)} frames", flush=True)
 pipe._decode_and_save_video(video, audio, os.path.expanduser(a.out), frame_rate=FPS)
 print(f"[long] Done - {a.out}", flush=True)
