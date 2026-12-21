@@ -5,7 +5,7 @@ os.environ.setdefault("LTX2_COMPUTE_DTYPE", "bfloat16"); os.environ.setdefault("
 import mlx.core as mx
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "packages/ltx-core-mlx/src")); sys.path.insert(0, str(ROOT / "packages/ltx-pipelines-mlx/src"))
-MODEL_DIR = sorted((Path.home() / ".cache/huggingface/hub/models--dgrauet--ltx-2.5-mlx/snapshots").glob("*"))[-1]
+MODEL_DIR = Path(os.environ["LTX25_MODEL_DIR"]) if os.environ.get("LTX25_MODEL_DIR") else sorted((Path.home() / ".cache/huggingface/hub/models--dgrauet--ltx-2.5-mlx/snapshots").glob("*"))[-1]
 ap = argparse.ArgumentParser(); ap.add_argument("--work-dir", required=True); ap.add_argument("--chunks", type=int, nargs="+", required=True)
 ap.add_argument("--out", required=True); ap.add_argument("--decoder", default="conv", choices=["conv", "diffusion"]); ap.add_argument("--fps", type=float, default=24.0); a = ap.parse_args()
 from ltx_core_mlx.utils.positions import compute_audio_token_count

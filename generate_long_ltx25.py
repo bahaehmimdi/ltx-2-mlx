@@ -7,7 +7,7 @@ os.environ.setdefault("LTX2_COMPUTE_DTYPE", "bfloat16")
 import mlx.core as mx
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "packages/ltx-core-mlx/src")); sys.path.insert(0, str(ROOT / "packages/ltx-pipelines-mlx/src"))
-MODEL_DIR = sorted((Path.home() / ".cache/huggingface/hub/models--dgrauet--ltx-2.5-mlx/snapshots").glob("*"))[-1]
+MODEL_DIR = Path(os.environ["LTX25_MODEL_DIR"]) if os.environ.get("LTX25_MODEL_DIR") else sorted((Path.home() / ".cache/huggingface/hub/models--dgrauet--ltx-2.5-mlx/snapshots").glob("*"))[-1]
 ap = argparse.ArgumentParser()
 ap.add_argument("--prompt-file", action="append", required=True, help="one per chunk, the last one repeats")
 ap.add_argument("--seconds", type=float, required=True); ap.add_argument("--chunk-frames", type=int, default=240)
@@ -25,6 +25,7 @@ ap.add_argument("--ingredient-mode", default="guide", choices=["guide", "referen
 ap.add_argument("--no-decode", action="store_true", help="stop once every chunk latent is saved in --work-dir (decode later from disk, e.g. decode_chunks_diff.py)")
 ap.add_argument("--msr-slot", default=os.path.expanduser("~/models/licon_msr/msr_v2_slot.safetensors"), help="Licon MSR slot-embedding tensors (--ingredient-mode msr)")
 ap.add_argument("--msr-frames", type=int, default=25, help="reference image repeated into a still clip of this many frames (25 or 33)")
+ap.add_argument("--stage1-steps", type=int, default=None, help="stage 1 denoising steps (default: full distilled table = 8)"); ap.add_argument("--stage2-steps", type=int, default=None, help="stage 2 steps (default 3; fewer = faster, keeps the tail of the schedule)")
 ap.add_argument("--fps", type=float, default=24.0); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--work-dir", required=True); ap.add_argument("--out", required=True)
 a = ap.parse_args()
 FPS = a.fps
@@ -90,7 +91,11 @@ class _P(ExtendDistilledPipeline):
 pipe = _P(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
 if a.lora:
     pipe._pending_loras = [(os.path.expanduser(p), a.lora_strength) for p in a.lora]
-pre_encode(pipe, prompts)
+if os.environ.get("LTX25_EMB"):   # LTX25_EMB=<file>: prompt embeddings cached in a file (computed once, loaded by a Mac without the text encoder)
+    from ltx25_common import pre_encode_cached
+    pre_encode_cached(pipe, prompts, os.environ["LTX25_EMB"])
+else:
+    pre_encode(pipe, prompts)
 CARRY = a.carry
 CARRY_AUDIO = carry_audio_tokens(FPS, 8 * (CARRY - 1) + 1)
 target = int(round(a.seconds * FPS))
@@ -154,7 +159,7 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
             video_full=pipe.video_patchifier.patchify(video[:, :, -CARRY:])[0],
             audio=pipe.audio_patchifier.patchify(audio)[0][:, -CARRY_AUDIO:, :], latent_frames=CARRY)
         stage1, frames, _, _ = pipe._stage1(prompt, a.height, a.width, frames, frame_rate=FPS, seed=a.seed + i,
-                                            stage1_steps=None, image=None, images=None, prompt_relay=None,
+                                            stage1_steps=a.stage1_steps, image=None, images=None, prompt_relay=None,
                                             generated_keyframes=0, enable_teacache=False)
         half = pipe.video_patchifier.unpatchify(stage1.video_tokens, stage1.latent_dims)
         up = pipe._upsample_latent(half)
@@ -165,7 +170,7 @@ while video is None or 1 + 8 * (video.shape[2] - 1) < target:
             extra.append(VideoConditionByKeyframeIndex(8 * (up.shape[2] - 1), pipe.end_full, (up.shape[2], up.shape[3], up.shape[4]), FPS, strength=a.end_strength))
         extra += ingredient_items(pipe.ing_full, (up.shape[2], up.shape[3], up.shape[4]))
         new_v, new_a = pipe._stage2(stage1, up, num_frames=frames, frame_rate=FPS, seed=a.seed + i,
-                                    stage2_steps=None, extra_conditionings=extra)
+                                    stage2_steps=a.stage2_steps, extra_conditionings=extra)
         pipe._carry = None
         half_tail = half[:, :, -CARRY:]
         if not first:

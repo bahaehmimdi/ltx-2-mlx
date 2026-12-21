@@ -12,30 +12,35 @@ sys.path.insert(0, SPLIT_DIR)
 ap = argparse.ArgumentParser(allow_abbrev=False)
 ap.add_argument("--ssd-from", type=int, default=None, help="blocks from this index are read from THIS Mac's SSD (original bf16 safetensors, read-only, next block prefetched during compute): no link hop, no write")
 ap.add_argument("--purge-step", action="store_true", help="sudo -n purge at the start of every forward (block 0): frees file cache before the GPU working set jumps at the stage-2 transition")
+ap.add_argument("--solo", action="store_true", help="autonomous Mac: no second Mac, every block is read from THIS Mac's SSD (original bf16 safetensors, read-only, next block read ahead while this one computes)")
 ap.add_argument("--split", type=int, default=33, help="first block held by the second Mac")
 ap.add_argument("--host", default="drawthings-mac")
 ap.add_argument("--port", type=int, default=9852)
 ap.add_argument("--pack", default="e378b7e1b50fcb1795fce74219b40bb0b1ede1e2")
 args, rest = ap.parse_known_args()
+if args.solo:
+    args.split, args.ssd_from = 0, 0
 if rest and rest[0] == "--":
     rest = rest[1:]
 
 ip = next(l.split()[1] for l in subprocess.run(["ssh", "-G", args.host], capture_output=True, text=True).stdout.splitlines()
           if l.startswith("hostname "))
-subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_server.py; pkill -f block_dir_server.py; sudo -n purge"])
-srv = subprocess.Popen(["ssh", "-o", "BatchMode=yes", args.host,
-                        f"cd ~/ltx25-split && PYTHONPATH=. exec venv/bin/python -u block_huff_server.py "
-                        f"--dir ~/ltx25-split/huff --first {args.split} --last {(args.ssd_from if args.ssd_from is not None else 48) - 1} "
-                        f"--bind {ip} --port {args.port}"])
-t0 = time.time()
-while True:  # the server listens once every block is compressed in its RAM
-    try:
-        socket.create_connection((ip, args.port), timeout=2).close(); break
-    except OSError:
-        if srv.poll() is not None or time.time() - t0 > 900:
-            sys.exit("second Mac server did not come up")
-        time.sleep(3)
-print(f"[lossless] second Mac ready after {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
+srv = None
+if not args.solo:
+  subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_server.py; pkill -f block_dir_server.py; sudo -n purge"])
+  srv = subprocess.Popen(["ssh", "-o", "BatchMode=yes", args.host,
+                          f"cd ~/ltx25-split && PYTHONPATH=. exec venv/bin/python -u block_huff_server.py "
+                          f"--dir ~/ltx25-split/huff --first {args.split} --last {(args.ssd_from if args.ssd_from is not None else 48) - 1} "
+                          f"--bind {ip} --port {args.port}"])
+  t0 = time.time()
+  while True:  # the server listens once every block is compressed in its RAM
+      try:
+          socket.create_connection((ip, args.port), timeout=2).close(); break
+      except OSError:
+          if srv.poll() is not None or time.time() - t0 > 900:
+              sys.exit("second Mac server did not come up")
+          time.sleep(3)
+  print(f"[lossless] second Mac ready after {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
 
 import mlx.core as mx  # noqa: E402
 import huff_store as HS  # noqa: E402
@@ -48,8 +53,8 @@ def mem(tag):
     print(f"[mem] {tag}: MLX active {mx.get_active_memory() / 2**30:.2f} GB, cache {mx.get_cache_memory() / 2**30:.2f} GB, "
           f"RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30:.2f} GB (peak)", file=sys.stderr, flush=True)
 mx.set_cache_limit(1 << 30)
-loader = RemoteBlockLoader(ip, args.port)
-loader2 = RemoteBlockLoader(ip, args.port)  # second socket: receives the NEXT remote block while this one computes (network only, no MLX in the thread)
+loader = RemoteBlockLoader(ip, args.port) if not args.solo else None
+loader2 = RemoteBlockLoader(ip, args.port) if not args.solo else None  # second socket: receives the NEXT remote block while this one computes (network only, no MLX in the thread)
 REMOTE_END = args.ssd_from if args.ssd_from is not None else 48
 _PF, _PFT = {}, {}
 def _prefetch(i):
@@ -147,5 +152,6 @@ try:
 finally:
     print(f"[lossless] local: {st['dec_n']} decodes {st['dec_s']:.0f}s ; remote: "
           f"{st['rem_n']} blocks {st['rem_s']:.0f}s; ssd: {st['ssd_n']} blocks {st['ssd_s']:.0f}s; local blocks held compressed: {len(LOCAL)}", file=sys.stderr, flush=True)
-    srv.terminate()
-    subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_server.py"])
+    if srv is not None:
+        srv.terminate()
+        subprocess.run(["ssh", "-o", "BatchMode=yes", args.host, "pkill -f block_huff_server.py"])

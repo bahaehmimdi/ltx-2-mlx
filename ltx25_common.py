@@ -49,3 +49,25 @@ def pre_encode(pipe, prompts):
         mx.eval(*pipe._emb[p])
         pipe.prompt_encoder.free()
         mx.clear_cache()
+
+
+def pre_encode_cached(pipe, prompts, path):
+    """pre_encode, with the embeddings kept in one safetensors file: a Mac without the 24 GB text encoder loads them instead
+    (computed once on the Mac that has it)."""
+    import hashlib
+    import os
+
+    key = lambda p: hashlib.sha1(p.encode()).hexdigest()[:16]  # noqa: E731
+    path = os.path.expanduser(path)
+    if os.path.exists(path):
+        d = mx.load(path)
+        for p in prompts:
+            if f"{key(p)}.v" in d:
+                pipe._emb[p] = (d[f"{key(p)}.v"], d[f"{key(p)}.a"])
+    todo = [p for p in prompts if p not in pipe._emb]
+    if todo:
+        pre_encode(pipe, todo)
+        out = {}
+        for p in prompts:
+            out[f"{key(p)}.v"], out[f"{key(p)}.a"] = pipe._emb[p]
+        mx.save_safetensors(path, out)
