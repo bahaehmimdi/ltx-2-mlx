@@ -176,18 +176,26 @@ def main():
         log(f"TAEHV decode: {time.time()-t_t:.2f}s")
 
         taehv_path = str(OUTDIR / f"taehv_{stamp}.mp4")
-        frames_np = np.array(frames_tiny[0].astype(mx.float32) * 255).clip(0, 255).astype(np.uint8)
-        T, C, H, W = frames_np.shape
+        # Sharpen TAEHV in numpy: 3x3 unsharp mask per frame
+        frames_f = np.array(frames_tiny[0].astype(mx.float32))  # (T, 3, H, W) [0,1]
+        T, C, H, W = frames_f.shape
+        from scipy.ndimage import uniform_filter
+        for i in range(T):
+            for c in range(C):
+                blurred = uniform_filter(frames_f[i, c], size=5)
+                frames_f[i, c] = frames_f[i, c] + 1.5 * (frames_f[i, c] - blurred)
+        frames_np = np.clip(frames_f * 255, 0, 255).astype(np.uint8)
         ff = subprocess.Popen(
             ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
              "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+             "-vf", "eq=contrast=1.1:brightness=0.02",
+             "-c:v", "libx264", "-preset", "medium", "-crf", "16",
              "-pix_fmt", "yuv420p", taehv_path],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for i in range(T):
             ff.stdin.write(frames_np[i].transpose(1, 2, 0).tobytes())
         ff.stdin.close(); ff.wait()
-        log(f"TAEHV saved: {taehv_path}")
+        log(f"TAEHV saved (sharpened): {taehv_path}")
         del frames_tiny, frames_np, tiny
         mx.clear_cache()
 
