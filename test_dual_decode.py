@@ -11,7 +11,7 @@ import os, sys, time
 from pathlib import Path
 
 os.environ.setdefault("LTX2_COMPUTE_DTYPE", "bfloat16")
-os.environ.setdefault("LTX2_VAE_DECODE_BUDGET_GB", "8.0")
+os.environ.setdefault("LTX2_VAE_DECODE_BUDGET_GB", "16.0")
 
 import mlx.core as mx
 
