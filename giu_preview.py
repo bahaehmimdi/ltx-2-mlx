@@ -356,6 +356,16 @@ textarea.dt-input{resize:vertical;min-height:60px}
         <div class="progress" id="progress"><div class="progress-fill" id="progress-fill"></div></div>
       </div>
 
+      <div class="sec">
+        <div class="sec-title">Stored Latents</div>
+        <div class="sec-desc">Latents are saved after stage 2. Decode any with the full conv VAE without re-generating.</div>
+        <button class="btn" id="btn-decode" onclick="doDecodeLast()" style="background:#4ecdc4">Decode Last (Full VAE)</button>
+        <select class="dt-select" id="latent-list" style="margin-top:4px" onchange="onLatentSelect(this.value)">
+          <option value="">— select saved latent —</option>
+        </select>
+        <div id="latent-info" style="font-size:10px;color:var(--muted);margin-top:2px"></div>
+      </div>
+
     </div>
   </div>
 
@@ -485,8 +495,47 @@ async function doStop() {
   await pywebview.api.stop();
 }
 
+async function doDecodeLast() {
+  const sel = document.getElementById('latent-list').value;
+  setRunning(true);
+  document.getElementById('log-panel').innerHTML = '';
+  if (sel) {
+    await pywebview.api.decode_file(sel);
+  } else {
+    await pywebview.api.decode_last();
+  }
+}
+
+function onLatentSaved(name) {
+  document.getElementById('latent-info').textContent = 'Last: ' + name;
+  refreshLatentList();
+}
+
+function onLatentSelect(path) {
+  if (!path) return;
+  document.getElementById('latent-info').textContent = 'Selected: ' + path.split('/').pop();
+}
+
+async function refreshLatentList() {
+  const raw = await pywebview.api.list_latents();
+  const files = JSON.parse(raw);
+  const sel = document.getElementById('latent-list');
+  sel.innerHTML = '<option value="">— select saved latent —</option>';
+  for (const f of files) {
+    const opt = document.createElement('option');
+    opt.value = f.path;
+    opt.textContent = f.name + ' (' + f.size_mb.toFixed(1) + ' MB)';
+    sel.appendChild(opt);
+  }
+}
+
 function onDone() { setRunning(false); }
+window.addEventListener('pywebviewready', () => { refreshLatentList(); });
 </script></body></html>"""
+
+
+LATENT_DIR = ROOT / "gen" / "latents"
+LATENT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 class Api:
@@ -495,6 +544,7 @@ class Api:
         self.running = False
         self._stop = False
         self._tiny_dec = None
+        self._last_latent_path = None  # path to last saved .safetensors
 
     def _js(self, code):
         if self.window:
@@ -542,6 +592,116 @@ class Api:
         self.running = True
         self._stop = False
         threading.Thread(target=self._run, args=(json.loads(params_json),), daemon=True).start()
+
+    def decode_last(self):
+        """Re-decode the last saved latents with the full conv VAE."""
+        if self.running:
+            return
+        if not self._last_latent_path or not Path(self._last_latent_path).exists():
+            self._log_err("No saved latents to decode")
+            return
+        self.running = True
+        self._stop = False
+        threading.Thread(target=self._run_decode, args=(self._last_latent_path,), daemon=True).start()
+
+    def decode_file(self, path):
+        """Decode a specific latent .safetensors file with full VAE."""
+        if self.running:
+            return
+        self.running = True
+        self._stop = False
+        threading.Thread(target=self._run_decode, args=(path,), daemon=True).start()
+
+    def list_latents(self):
+        """Return list of saved latent files."""
+        files = sorted(LATENT_DIR.glob("*.safetensors"), reverse=True)
+        return json.dumps([{"name": f.name, "path": str(f), "size_mb": f.stat().st_size / 1e6} for f in files[:20]])
+
+    def _run_decode(self, latent_path):
+        """Decode saved latents with full conv VAE."""
+        import mlx.core as mx
+        try:
+            self._log_info("=" * 60)
+            self._log_info(f"Full VAE decode: {Path(latent_path).name}")
+            self._log_info("=" * 60)
+
+            # Load metadata
+            meta_path = latent_path.replace(".safetensors", ".json")
+            fps = 24.0
+            seed = 42
+            if Path(meta_path).exists():
+                import json as _json
+                with open(meta_path) as f:
+                    meta = _json.load(f)
+                fps = meta.get("fps", 24.0)
+                seed = meta.get("seed", 42)
+                self._log(f"Prompt: {meta.get('prompt', '?')[:80]}...")
+                self._log(f"Size: {meta.get('width')}x{meta.get('height')}, Frames: {meta.get('num_frames')}, Seed: {seed}")
+
+            # Load latents
+            self._log_info("Loading latents from disk...")
+            t0 = time.time()
+            data = mx.load(latent_path)
+            video = data["video"]
+            audio = data.get("audio")
+            mx.eval(video)
+            if audio is not None:
+                mx.eval(audio)
+            dt_load = time.time() - t0
+            self._log_time(f"Latents loaded in {dt_load:.1f}s: video={list(video.shape)}")
+            self._update_mem()
+
+            # Find model and create pipeline for VAE decode only
+            MODEL_DIR = None
+            snap_dir = HOME / ".cache/huggingface/hub/models--dgrauet--ltx-2.5-mlx/snapshots"
+            if snap_dir.exists():
+                snaps = sorted(snap_dir.glob("*"))
+                if snaps:
+                    MODEL_DIR = snaps[-1]
+            if MODEL_DIR is None:
+                self._log_err("LTX-2.5 model not found")
+                return
+
+            from ltx_pipelines_mlx.distilled import DistilledPipeline
+            pipe = DistilledPipeline(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True, distilled=True)
+
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            out_path = str(OUTDIR / f"ltx25_decode_{stamp}_s{seed}.mp4")
+
+            self._log_step("Full VAE decode + save...")
+            self._js("setProgress(50)")
+            t_vae = time.time()
+            pipe._decode_and_save_video(video, audio, out_path, frame_rate=fps, seed=seed)
+            dt_vae = time.time() - t_vae
+            self._log_time(f"VAE decode + save in {dt_vae:.1f}s")
+            self._js("setProgress(100)")
+
+            # Show final frame
+            try:
+                from PIL import Image
+                result = subprocess.run(
+                    ["ffmpeg", "-i", out_path, "-vframes", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                    capture_output=True, timeout=10)
+                if result.returncode == 0:
+                    img = Image.open(io.BytesIO(result.stdout))
+                    b64 = _img_to_b64(img)
+                    self._js(f"showFinalFrame('{b64}')")
+            except Exception:
+                pass
+
+            self._log_info("=" * 60)
+            self._log_info(f"DONE: {out_path}")
+            self._log_time(f"Total: {time.time()-t0:.1f}s (load={dt_load:.1f} vae={dt_vae:.1f})")
+            self._update_mem()
+            self._log_info("=" * 60)
+
+        except Exception as e:
+            self._log_err(f"ERROR: {e}")
+            import traceback
+            self._log_err(traceback.format_exc())
+        finally:
+            self.running = False
+            self._js("onDone()")
 
     def _taehv_preview(self, tiny, latent, label_prefix, mx):
         """Decode latent with TAEHV and push preview frames to the GUI."""
@@ -701,8 +861,26 @@ class Api:
                 self._log_info("TAEHV preview of stage 2 full-res latent...")
                 self._taehv_preview(tiny, video, "S2", mx)
 
+            # --- Save latents to disk ---
+            latent_path = str(LATENT_DIR / f"ltx25_{stamp}_s{p['seed']}.safetensors")
+            self._log_info(f"Saving latents to {latent_path}...")
+            mx.save_safetensors(latent_path, {"video": video, "audio": audio})
+            self._last_latent_path = latent_path
+            v_gb = video.nbytes / 1e9
+            a_gb = audio.nbytes / 1e9 if audio is not None else 0
+            self._log_info(f"Latents saved: video={list(video.shape)} ({v_gb:.2f} GB) audio={list(audio.shape) if audio is not None else 'none'} ({a_gb:.2f} GB)")
+            # Save metadata alongside
+            meta_path = latent_path.replace(".safetensors", ".json")
+            import json as _json
+            with open(meta_path, "w") as _f:
+                _json.dump({"prompt": p["prompt"], "width": p["width"], "height": p["height"],
+                            "frames": p["frames"], "fps": p["fps"], "seed": p["seed"],
+                            "s1_steps": p["s1_steps"], "s2_steps": p["s2_steps"],
+                            "num_frames": num_frames}, _f)
+            self._js(f"onLatentSaved('{Path(latent_path).name}')")
+
             if self._stop:
-                self._log_warn("Stopped before VAE decode")
+                self._log_warn("Stopped before VAE decode — latents saved, use Decode Last")
                 return
 
             # --- Full VAE decode ---
