@@ -402,9 +402,16 @@ def main():
         print(f"[temporal] Saved upsampled latents to {out_latent}", flush=True)
         return
 
+    # Patch VAE decode to temporal-only (no spatial tiling)
+    from ltx_core_mlx.model.video_vae.video_vae import TilingConfig, TemporalTilingConfig
+    import ltx_core_mlx.model.video_vae.video_vae as vae_mod
+    def _temporal_only(latent_shape, frame_rate=24.0, budget_bytes=None):
+        tc = TemporalTilingConfig(tile_size_in_frames=16, tile_overlap_in_frames=8)
+        return TilingConfig(temporal_config=tc)
+    vae_mod._compute_decode_tiling = _temporal_only
+
     # Decode
-    print(f"\n[temporal] Decoding {num_frames} frames at {final_fps} fps...", flush=True)
-    os.environ["LTX2_VAE_DECODE_BUDGET_GB"] = "100"  # temporal-only decode
+    print(f"\n[temporal] Decoding {num_frames} frames at {final_fps} fps (temporal-only VAE)...", flush=True)
     pipe._decode_and_save_video(video_latent, audio_out, os.path.expanduser(a.out), frame_rate=final_fps)
     print(f"[temporal] Done: {a.out}", flush=True)
 
