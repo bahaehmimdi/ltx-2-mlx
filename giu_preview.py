@@ -663,7 +663,7 @@ class Api:
                 return
 
             from ltx_pipelines_mlx.distilled import DistilledPipeline
-            pipe = DistilledPipeline(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True, distilled=True)
+            pipe = DistilledPipeline(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
 
             stamp = time.strftime("%Y%m%d_%H%M%S")
             out_path = str(OUTDIR / f"ltx25_decode_{stamp}_s{seed}.mp4")
@@ -787,7 +787,7 @@ class Api:
                     super().load()
                     self.dit.set_compute_dtype(mx.bfloat16)
 
-            pipe = _Preview(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True, distilled=True)
+            pipe = _Preview(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
             pre_encode(pipe, [p["prompt"]])
             dt_enc = time.time() - t0
             self._log_time(f"Prompt encoded in {dt_enc:.1f}s")
