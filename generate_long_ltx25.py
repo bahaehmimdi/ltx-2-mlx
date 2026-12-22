@@ -105,18 +105,18 @@ video = audio = half_tail = None
 if a.anchor:
     from ltx_core_mlx.utils.image import load_video_frames
     from ltx_pipelines_mlx.retake import encode_video_tensor
-    def _ref(enc):
-        return (encode_video_tensor(enc, load_video_frames(a.anchor, a.height, a.width, 1)),
-                encode_video_tensor(enc, load_video_frames(a.anchor, a.height // 2, a.width // 2, 1)))
+    def _ref(enc):  # phase 1 (stage 1 only) never uses the full-size reference: do not encode it (at 2x the size it swapped Mac 1)
+        hh = encode_video_tensor(enc, load_video_frames(a.anchor, a.height // 2, a.width // 2, 1))
+        return (hh if a.phase == 1 else encode_video_tensor(enc, load_video_frames(a.anchor, a.height, a.width, 1)), hh)
     full, half_ref = pipe.image_conditioner(_ref, free_after=True)
     pipe.ref_full = pipe.video_patchifier.patchify(full)[0]; pipe.ref_half = pipe.video_patchifier.patchify(half_ref)[0]
     mx.eval(pipe.ref_full, pipe.ref_half)
 if a.end_anchor:
     from ltx_core_mlx.utils.image import load_video_frames
     from ltx_pipelines_mlx.retake import encode_video_tensor
-    def _end(enc):
-        return (encode_video_tensor(enc, load_video_frames(a.end_anchor, a.height, a.width, 1)),
-                encode_video_tensor(enc, load_video_frames(a.end_anchor, a.height // 2, a.width // 2, 1)))
+    def _end(enc):  # phase 1 (stage 1 only) never uses the full-size reference: do not encode it (at 2x the size it swapped Mac 1)
+        hh = encode_video_tensor(enc, load_video_frames(a.end_anchor, a.height // 2, a.width // 2, 1))
+        return (hh if a.phase == 1 else encode_video_tensor(enc, load_video_frames(a.end_anchor, a.height, a.width, 1)), hh)
     efull, ehalf = pipe.image_conditioner(_end, free_after=True)
     pipe.end_full = pipe.video_patchifier.patchify(efull)[0]; pipe.end_half = pipe.video_patchifier.patchify(ehalf)[0]
     mx.eval(pipe.end_full, pipe.end_half)
