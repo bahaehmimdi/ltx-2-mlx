@@ -29,9 +29,9 @@ MOTION_LORA = Path.home() / "Documents/mvmt_ltx_25_500.safetensors"
 
 PROMPT = (
     "Ohwxfee, a beautiful young fairy woman with long braided brown hair and flowers, leaf dress, iridescent glowing wings. "
-    "Portrait shot in a twilight enchanted forest. She slowly raises both hands outward at chest height, palms open and fingers spread wide, "
-    "gracefully releasing streams of golden and blue magical particles that drift and curl through the air like flowing water. "
-    "Her arms move in a slow, fluid arc from center to sides, trailing ribbons of shimmering light from her fingertips. "
+    "Portrait shot in a twilight enchanted forest. She gently moves her arms outward in a slow graceful arc, "
+    "releasing golden and blue magical particles that drift and curl through the air like flowing water. "
+    "Anatomically correct hands with five fingers, relaxed natural hand poses, no extra fingers. "
     "Her body follows the motion with a gentle continuous sway, weight shifting smoothly from one foot to the other, "
     "shoulders and torso rotating subtly with each gesture in a natural flowing rhythm. "
     "While her hands paint the air with magic, she speaks softly to the camera with a warm smile, lips moving naturally. "
