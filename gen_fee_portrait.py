@@ -27,15 +27,20 @@ MODEL_DIR = sorted((Path.home() / ".cache/huggingface/hub/models--dgrauet--ltx-2
 LORA_PATH = Path.home() / "outputs/fee/lora/ohwxfee_02000.safetensors"
 
 PROMPT = (
-    "ohwxfee, a young fairy woman with long braided brown hair and flowers in her hair, "
-    "wearing a dress made of leaves with large iridescent glowing wings, "
-    "standing in a magical forest at twilight, portrait shot, "
-    "gentle natural body sway, she looks at the camera with a warm smile and says 'watch my story on tiktok', "
-    "golden sparkles and blue magical particles swirl around her hands, "
-    "her wings slowly flutter with ethereal glow, fireflies drift through the air, "
-    "soft magical lighting, cinematic fantasy film, shallow depth of field, "
-    "one continuous shot, slow gentle camera movement, consistent face and body. "
-    "4k, photorealistic details, warm color grading."
+    "Ohwxfee, a beautiful young fairy woman with long, intricately braided brown hair adorned with delicate flowers. "
+    "She wears an elegant dress crafted from natural leaves and petals, with large, iridescent, softly glowing fairy wings. "
+    "She stands in a magical enchanted forest at twilight, surrounded by floating fireflies and shimmering magical particles. "
+    "In a portrait shot, she gently sways naturally, maintaining a warm, friendly smile as she looks directly into the camera "
+    "and says clearly: 'Watch my story on TikTok!' "
+    "As she speaks, golden sparkles and glowing blue magical particles gracefully swirl around her hands. "
+    "Her delicate wings slowly flutter, radiating a beautiful ethereal glow. "
+    "Tiny fireflies drift gently through the background, creating a dreamy, enchanting atmosphere. "
+    "Soft cinematic fantasy lighting, subtle magical reflections, realistic skin texture, photorealistic facial details, "
+    "natural expressions, and lifelike movements. Warm golden color grading with subtle mystical blue accents. "
+    "One continuous shot, slow and smooth camera movement, shallow depth of field, beautifully blurred magical forest background. "
+    "Maintain consistent facial features, hairstyle, body proportions, clothing, and character identity throughout the entire video. "
+    "Style: Ultra-realistic cinematic fantasy film, 4K resolution, highly detailed textures, natural body movement, "
+    "seamless animation, enchanting atmosphere."
 )
 
 WIDTH, HEIGHT, FRAMES = 960, 1728, 57

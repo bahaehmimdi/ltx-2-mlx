@@ -61,9 +61,13 @@ class TGrow(nn.Module):
         self.conv = _conv1x1(n_f, n_f * stride, bias=False)
 
     def __call__(self, x):
-        # x: (NT, H, W, C) -> conv -> (NT, H, W, C*stride) -> reshape -> (NT*stride, H, W, C)
+        # x: (NT, H, W, C) -> conv -> (NT, H, W, C*stride)
+        # NHWC needs an explicit transpose to move stride next to N before merging,
+        # because H,W sit between N and C (unlike NCHW where a plain reshape works).
         NT, H, W, C = x.shape
         x = self.conv(x)  # (NT, H, W, C*stride)
+        x = x.reshape(NT, H, W, self.stride, C)
+        x = x.transpose(0, 3, 1, 2, 4)  # (NT, stride, H, W, C)
         return x.reshape(NT * self.stride, H, W, C)
 
 
