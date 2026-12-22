@@ -191,20 +191,7 @@ def save_waveform(waveform: mx.array, path: str, sample_rate: int = 48000) -> No
         num_channels = 1
         wav = wav[:, None]
 
-    wav = wav.astype(mx.float32)
-    peak = mx.max(mx.abs(wav))
-    rms = mx.sqrt(mx.mean(wav * wav))
-    mx.eval(peak, rms)
-    peak_v, rms_v = peak.item(), rms.item()
-
-    if peak_v > 1e-8 and peak_v < 0.5:
-        crest = peak_v / max(rms_v, 1e-12)
-        if crest < 50:
-            wav = wav * (0.9 / peak_v)
-        else:
-            print(f"[audio] high crest factor ({crest:.0f}), likely noise — skipping normalization")
-
-    wav_int16 = mx.contiguous((mx.clip(wav, -1.0, 1.0) * 32767).astype(mx.int16))
+    wav_int16 = mx.contiguous((mx.clip(wav.astype(mx.float32), -1.0, 1.0) * 32767).astype(mx.int16))
     mx.eval(wav_int16)
 
     with wave.open(path, "w") as wf:

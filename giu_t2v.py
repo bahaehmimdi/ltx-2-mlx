@@ -125,10 +125,11 @@ select,input[type=text],input[type=number],textarea{
   background:#16213e;border:1px solid #333;color:#e0e0e0;padding:8px 10px;border-radius:6px;font-size:13px;width:100%}
 textarea{resize:vertical;min-height:70px;font-family:inherit}
 select:focus,input:focus,textarea:focus{outline:none;border-color:#7c83ff}
-.checkbox-group{display:flex;flex-wrap:wrap;gap:6px}
-.checkbox-group label{display:flex;align-items:center;gap:4px;font-size:12px;color:#e0e0e0;
-  background:#16213e;padding:4px 10px;border-radius:4px;cursor:pointer;text-transform:none;letter-spacing:0}
-.checkbox-group input[type=checkbox]{accent-color:#7c83ff}
+.lora-item{display:flex;align-items:center;gap:6px;background:#16213e;padding:5px 10px;border-radius:4px;margin-bottom:4px}
+.lora-item input[type=checkbox]{accent-color:#7c83ff;flex-shrink:0}
+.lora-item .lora-name{font-size:12px;color:#e0e0e0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lora-item input[type=range]{width:60px;accent-color:#7c83ff}
+.lora-item .lora-str{font-size:11px;color:#7c83ff;width:28px;text-align:center}
 button{background:#7c83ff;color:#fff;border:none;padding:10px 24px;border-radius:6px;font-size:14px;
   cursor:pointer;font-weight:600;transition:all .2s}
 button:hover{background:#6a71e0}
@@ -149,6 +150,8 @@ button:disabled{background:#444;cursor:not-allowed}
 .toggle .slider:before{content:"";position:absolute;height:14px;width:14px;left:3px;bottom:3px;
   background:#fff;border-radius:50%;transition:.3s}
 .toggle input:checked+.slider:before{transform:translateX(16px)}
+#lastframe_box{display:none;margin-top:6px;padding:8px;background:#16213e;border-radius:6px;border:1px solid #333;text-align:center}
+#lastframe_box img{max-height:80px;border-radius:4px;margin-top:4px}
 </style></head><body>
 <h1>LTX-2.5 T2V Generator</h1>
 
@@ -174,21 +177,24 @@ button:disabled{background:#444;cursor:not-allowed}
 <div class="row">
   <div class="col"><label>Resolution (half-res stage 1)</label>
     <select id="resolution">
-      <option value="352,240">352×240 (→704×480)</option>
-      <option value="240,352">240×352 (→480×704)</option>
-      <option value="288,288">288×288 (→576×576)</option>
+      <option value="352,240">352x240 (->704x480)</option>
+      <option value="240,352">240x352 (->480x704)</option>
+      <option value="288,288">288x288 (->576x576)</option>
     </select></div>
   <div class="col">
     <div class="toggle-row"><label class="toggle"><input type="checkbox" id="enable_stage2" checked>
       <span class="slider"></span></label><label>Stage 2 refine</label></div>
     <div class="toggle-row"><label class="toggle"><input type="checkbox" id="enable_audio" checked>
       <span class="slider"></span></label><label>Audio</label></div>
+    <div class="toggle-row"><label class="toggle"><input type="checkbox" id="use_lastframe">
+      <span class="slider"></span></label><label>Continue from last frame</label></div>
+    <div id="lastframe_box"><span style="font-size:11px;color:#aaa">No video generated yet</span></div>
   </div>
 </div>
 
 <div class="row">
   <div class="col"><label>Extra LoRAs</label>
-    <div class="checkbox-group" id="extra_loras"></div></div>
+    <div id="extra_loras"></div></div>
 </div>
 
 <div class="row">
@@ -205,6 +211,7 @@ button:disabled{background:#444;cursor:not-allowed}
 
 <script>
 const LORAS = LORAS_JSON_PLACEHOLDER;
+let lastFramePath = null;
 
 function init() {
   const steps = document.getElementById('steps_lora');
@@ -218,6 +225,35 @@ function init() {
   const eff = document.getElementById('effect');
   Object.keys(LORAS.effects).forEach(k => {
     const o = document.createElement('option'); o.value = k; o.text = k; eff.add(o);
+  });
+
+  // Populate extra LoRAs with checkboxes + strength sliders
+  const container = document.getElementById('extra_loras');
+  const allLoras = {};
+  ['characters','effects'].forEach(cat => {
+    Object.entries(LORAS[cat]).forEach(([k,v]) => {
+      if (v.file && k !== 'none') allLoras[k] = v.file;
+    });
+  });
+  Object.entries(allLoras).forEach(([name, path]) => {
+    const div = document.createElement('div');
+    div.className = 'lora-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.dataset.path = path; cb.className = 'lora-cb';
+    const lbl = document.createElement('span');
+    lbl.className = 'lora-name'; lbl.textContent = name; lbl.title = path;
+    const slider = document.createElement('input');
+    slider.type = 'range'; slider.min = '0'; slider.max = '2.0'; slider.step = '0.1'; slider.value = '1.0';
+    slider.className = 'lora-slider';
+    const strLbl = document.createElement('span');
+    strLbl.className = 'lora-str'; strLbl.textContent = '1.0';
+    slider.oninput = () => { strLbl.textContent = parseFloat(slider.value).toFixed(1); };
+    div.append(cb, lbl, slider, strLbl);
+    container.appendChild(div);
+  });
+
+  document.getElementById('use_lastframe').addEventListener('change', function() {
+    document.getElementById('lastframe_box').style.display = this.checked ? 'block' : 'none';
   });
 }
 
@@ -252,12 +288,28 @@ function showVideo(path) {
     '<video controls autoplay loop src="file://' + path + '?' + ts + '"></video>';
 }
 
+function setLastFrame(path) {
+  lastFramePath = path;
+  const box = document.getElementById('lastframe_box');
+  if (path) {
+    box.innerHTML = '<img src="file://' + path + '?' + Date.now() + '"><div style="font-size:11px;color:#7c83ff;margin-top:2px">Last frame ready</div>';
+  }
+}
+
 async function generate() {
   const btn = document.getElementById('btn_generate');
   const btnStop = document.getElementById('btn_stop');
   btn.disabled = true; btnStop.disabled = false;
   document.getElementById('status').textContent = '';
   document.getElementById('preview').innerHTML = '';
+
+  // Collect extra LoRAs
+  const extraLoras = [];
+  document.querySelectorAll('.lora-cb:checked').forEach(cb => {
+    const item = cb.closest('.lora-item');
+    const str = parseFloat(item.querySelector('.lora-slider').value);
+    extraLoras.push({path: cb.dataset.path, strength: str});
+  });
 
   const params = {
     prompt: document.getElementById('prompt').value,
@@ -269,6 +321,8 @@ async function generate() {
     resolution: document.getElementById('resolution').value,
     enable_stage2: document.getElementById('enable_stage2').checked,
     enable_audio: document.getElementById('enable_audio').checked,
+    use_lastframe: document.getElementById('use_lastframe').checked && lastFramePath != null,
+    extra_loras: extraLoras,
   };
 
   genStart = Date.now();
@@ -281,6 +335,7 @@ async function generate() {
       setProgress(100, 'Done!');
       log('Done! ' + result.total_time);
       if (result.video_path) { showVideo(result.video_path); }
+      if (result.last_frame) { setLastFrame(result.last_frame); }
     }
   } catch(e) { log('Error: ' + e); setProgress(0, 'Error'); }
   btn.disabled = false; btnStop.disabled = true;
@@ -299,6 +354,7 @@ class Api:
         self._cached_prompt = None
         self._cached_v_pos = None
         self._cached_a_pos = None
+        self._last_frame_path = None
 
     def _log(self, msg):
         self.window.evaluate_js(f"log({json.dumps(str(msg))})")
@@ -351,6 +407,9 @@ class Api:
         effect_cfg = LORAS["effects"][effect_key]
         sigmas_stage1 = step_cfg["sigmas"]
 
+        extra_loras_cfg = params.get("extra_loras", [])
+        use_lastframe = params.get("use_lastframe", False) and self._last_frame_path is not None
+
         if char_cfg.get("trigger"):
             prompt = f"{char_cfg['trigger']}, {prompt}"
 
@@ -377,7 +436,6 @@ class Api:
             from mlx_lm import load as mlx_lm_load
 
             te_path = str(MODEL_DIR / "text_encoder")
-            old_cache_limit = mx.get_cache_limit()
             mx.set_cache_limit(0)
 
             _orig_lw = nn.Module.load_weights
@@ -431,7 +489,6 @@ class Api:
 
             del gemma_model, gemma_tok, inner, token_ids
             gc.collect(); mx.clear_cache()
-            mx.set_cache_limit(old_cache_limit)
 
             extractor = GemmaFeaturesExtractorV2()
             conn_w = load_split_safetensors(MODEL_DIR / "connector.safetensors", prefix="connector.")
@@ -502,6 +559,16 @@ class Api:
                 lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
                 strength=1.0, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP))
 
+        for el in extra_loras_cfg:
+            p = Path(el["path"])
+            if p.exists():
+                strength = float(el.get("strength", 1.0))
+                stage1_lora_paths.append((p, strength))
+                stage1_block_sources.append(BlockLoraSource(
+                    lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
+                    strength=strength, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP))
+                self._log(f"Extra LoRA: {p.name} @ {strength}")
+
         # ===== Load non-block + fuse =====
         def load_non_block_fused(lora_paths):
             raw_w = mx.load(str(MODEL_DIR / "transformer-distilled.safetensors"))
@@ -513,7 +580,11 @@ class Api:
                     stripped = k[len("transformer."):] if k.startswith("transformer.") else k
                     non_block[stripped] = v
             del raw_w; gc.collect(); mx.clear_cache()
-            for lp in lora_paths:
+            for lp_entry in lora_paths:
+                if isinstance(lp_entry, tuple):
+                    lp, strength = lp_entry
+                else:
+                    lp, strength = lp_entry, 1.0
                 lora_raw = mx.load(str(lp))
                 nb_a, nb_b = {}, {}
                 for raw_key in lora_raw:
@@ -529,7 +600,7 @@ class Api:
                 del lora_raw; gc.collect()
                 for bk in nb_a:
                     if bk in non_block and bk in nb_b:
-                        non_block[bk] = non_block[bk] + nb_b[bk].astype(mx.bfloat16) @ nb_a[bk].astype(mx.bfloat16)
+                        non_block[bk] = non_block[bk] + strength * (nb_b[bk].astype(mx.bfloat16) @ nb_a[bk].astype(mx.bfloat16))
                 del nb_a, nb_b; gc.collect(); mx.clear_cache()
             return non_block
 
@@ -549,10 +620,54 @@ class Api:
         mx.eval(model.parameters())
         mx.set_cache_limit(0)
 
+        patchifier = VideoLatentPatchifier()
+
+        # Encode last frame if continuing
+        cond_latent = None
+        n_cond_tokens = 0
+        if use_lastframe:
+            self._progress(16, "Encoding last frame...")
+            self._log("Encoding last frame via VAE...")
+            from ltx_core_mlx.model.video_vae.video_vae import VideoEncoder
+            vae_enc_cond = VideoEncoder()
+            vae_w_cond = mx.load(str(MODEL_DIR / "vae_encoder.safetensors"))
+            stripped_cond = {}
+            for k, v in vae_w_cond.items():
+                if k.startswith("vae_encoder."): stripped_cond[k[len("vae_encoder."):]] = v
+                elif k.startswith("_"): stripped_cond[k[1:]] = v
+                else: stripped_cond[k] = v
+            vae_enc_cond.load_weights(list(stripped_cond.items()), strict=False)
+            mx.eval(vae_enc_cond.per_channel_statistics.parameters())
+            del vae_w_cond, stripped_cond; gc.collect(); mx.clear_cache()
+
+            img = Image.open(self._last_frame_path).convert("RGB").resize((W_half * 8, H_half * 8))
+            img_np = np.array(img).astype(np.float32) / 255.0 * 2.0 - 1.0
+            img_mx = mx.array(img_np)[None].transpose(0, 3, 1, 2)[:, :, None, :, :]  # (1,C,1,H,W)
+            mx.eval(img_mx)
+            cond_latent_raw = vae_enc_cond.encode(img_mx)
+            cond_latent_norm = vae_enc_cond.normalize_latent(cond_latent_raw.transpose(0, 2, 3, 4, 1))
+            cond_latent_bcfhw = cond_latent_norm.transpose(0, 4, 1, 2, 3)
+            cond_tokens, _ = patchifier.patchify(cond_latent_bcfhw)
+            mx.eval(cond_tokens)
+            n_cond_tokens = cond_tokens.shape[1]
+            self._log(f"Condition tokens: {n_cond_tokens} (1 frame)")
+            del vae_enc_cond, img_mx, cond_latent_raw, cond_latent_norm, cond_latent_bcfhw
+            gc.collect(); mx.clear_cache()
+
+        init_latent = mx.zeros((1, N1, C), dtype=mx.bfloat16)
+        denoise_mask = mx.ones((1, N1, 1), dtype=mx.bfloat16)
+        if use_lastframe and n_cond_tokens > 0:
+            init_latent[:, :n_cond_tokens, :] = cond_tokens
+            denoise_mask = mx.concatenate([
+                mx.zeros((1, n_cond_tokens, 1), dtype=mx.bfloat16),
+                mx.ones((1, N1 - n_cond_tokens, 1), dtype=mx.bfloat16),
+            ], axis=1)
+            del cond_tokens
+
         state_1 = LatentState(
-            latent=mx.zeros((1, N1, C), dtype=mx.bfloat16),
-            clean_latent=mx.zeros((1, N1, C), dtype=mx.bfloat16),
-            denoise_mask=mx.ones((1, N1, 1), dtype=mx.bfloat16),
+            latent=init_latent,
+            clean_latent=mx.array(init_latent),
+            denoise_mask=denoise_mask,
             positions=video_positions_1,
         )
         state_1 = noise_latent_state(state_1, sigma=1.0, seed=seed)
@@ -589,8 +704,6 @@ class Api:
         gc.collect(); mx.clear_cache()
 
         if self._stop: return {"error": "Stopped"}
-
-        patchifier = VideoLatentPatchifier()
 
         if enable_stage2:
             # ===== UPSCALE =====
@@ -654,7 +767,7 @@ class Api:
             video_positions_2 = compute_video_positions(lF, H_full, W_full, frame_rate=24.0)
             mx.eval(video_positions_2)
 
-            # Stage 2 uses only character LoRA (no step LoRA)
+            # Stage 2 uses character LoRA + extra LoRAs (no step LoRA)
             s2_lora_paths = []
             s2_block_sources = []
             if char_cfg["file"]:
@@ -663,6 +776,14 @@ class Api:
                 s2_block_sources.append(BlockLoraSource(
                     lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
                     strength=1.0, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP))
+            for el in extra_loras_cfg:
+                p = Path(el["path"])
+                if p.exists():
+                    strength = float(el.get("strength", 1.0))
+                    s2_lora_paths.append((p, strength))
+                    s2_block_sources.append(BlockLoraSource(
+                        lora_path=p, block_prefix=LTXV_LORA_BLOCK_PREFIX,
+                        strength=strength, sd_ops=LTXV_LORA_COMFY_RENAMING_MAP))
 
             dit2 = LTXModel(config)
             dit2.transformer_blocks = dit2.transformer_blocks[:1]
@@ -788,6 +909,13 @@ class Api:
             frame_np = np.array(frame.transpose(1, 2, 0))
             Image.fromarray(frame_np).save(f"{frame_dir}/{fi:04d}.png")
 
+        last_frame_file = str(OUT_DIR / "last_frame.png")
+        frame_last = decoded[0, :, n_out_frames - 1, :, :]
+        frame_last = mx.clip(frame_last * 0.5 + 0.5, 0, 1)
+        frame_last = (frame_last * 255).astype(mx.uint8)
+        Image.fromarray(np.array(frame_last.transpose(1, 2, 0))).save(last_frame_file)
+        self._last_frame_path = last_frame_file
+
         del decoded, vae, gen_video; gc.collect(); mx.clear_cache()
 
         # ===== Mux =====
@@ -820,6 +948,7 @@ class Api:
 
         return {
             "video_path": mp4_path,
+            "last_frame": last_frame_file,
             "total_time": f"stage1={dt1:.0f}s + stage2={dt2:.0f}s = {total_time:.0f}s total",
         }
 

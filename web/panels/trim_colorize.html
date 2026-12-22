@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family: -apple-system, system-ui, sans-serif; background:#1a1a2e; color:#e0e0e0; padding:20px; }
+h2 { margin-bottom:16px; color:#fff; }
+.row { margin-bottom:14px; }
+label { display:block; font-size:13px; color:#aaa; margin-bottom:4px; }
+button { padding:8px 20px; border:none; border-radius:6px; cursor:pointer; font-size:14px; font-weight:600; }
+.btn-pick { background:#3a86ff; color:#fff; }
+.btn-pick:hover { background:#2d6fe0; }
+.btn-go { background:#06d6a0; color:#111; }
+.btn-go:hover { background:#05b88a; }
+.btn-go:disabled { background:#444; color:#888; cursor:not-allowed; }
+input[type=range] { width:100%; accent-color:#3a86ff; }
+input[type=text] { width:100%; padding:6px 10px; border:1px solid #444; border-radius:6px; background:#222; color:#eee; font-size:13px; }
+#preview { max-width:100%; max-height:360px; border-radius:8px; background:#000; display:none; margin-top:10px; }
+#info { font-size:12px; color:#888; margin-top:6px; }
+#status { margin-top:12px; font-size:13px; color:#aaa; min-height:20px; }
+.frame-info { display:flex; justify-content:space-between; font-size:13px; color:#ccc; margin-top:4px; }
+</style>
+</head><body>
+<h2>IC-LoRA Colorize</h2>
+
+<div class="row">
+  <button class="btn-pick" id="pick-btn">Select Video</button>
+  <span id="filename" style="margin-left:10px;font-size:13px;color:#aaa;"></span>
+</div>
+
+<div class="row" id="slider-row" style="display:none;">
+  <label>Start Frame (121 frames will be used from here)</label>
+  <input type="range" id="slider" min="0" max="100" value="0">
+  <div class="frame-info">
+    <span id="frame-label">Frame 0</span>
+    <span id="range-end">→ Frame 120</span>
+    <span id="time-label">0.00s → 4.84s</span>
+  </div>
+</div>
+
+<img id="preview">
+
+<div class="row" id="prompt-row" style="display:none;">
+  <label>Prompt</label>
+  <input type="text" id="prompt" value="A vibrant colorful scene with rich saturated colors, warm lighting, cinematic color grading">
+</div>
+
+<div class="row" id="go-row" style="display:none;">
+  <button class="btn-go" id="go-btn">Trim & Colorize</button>
+</div>
+
+<div id="status">Loading...</div>
+<div id="info"></div>
+
+<script>
+let videoPath = null;
+let totalFrames = 0;
+let fps = 0;
+
+document.getElementById('pick-btn').addEventListener('click', async function() {
+  document.getElementById('status').textContent = 'Opening file dialog...';
+  let r;
+  try {
+    r = await window.pywebview.api.pick_video();
+  } catch(e) {
+    document.getElementById('status').textContent = 'Error: ' + e.message;
+    return;
+  }
+  if (!r) {
+    document.getElementById('status').textContent = 'No file selected';
+    return;
+  }
+  videoPath = r.path;
+  totalFrames = r.total_frames;
+  fps = r.fps;
+  document.getElementById('filename').textContent = r.name;
+  const maxStart = Math.max(0, totalFrames - 121);
+  document.getElementById('slider').max = maxStart;
+  document.getElementById('slider').value = 0;
+  document.getElementById('slider-row').style.display = 'block';
+  document.getElementById('prompt-row').style.display = 'block';
+  document.getElementById('go-row').style.display = 'block';
+  document.getElementById('info').textContent = totalFrames + ' frames, ' + fps + ' fps, ' + r.duration + 's';
+  document.getElementById('status').textContent = 'Ready';
+  onSlide(0);
+});
+
+let _debounce = null;
+document.getElementById('slider').addEventListener('input', function() {
+  onSlide(this.value);
+});
+
+function onSlide(val) {
+  val = parseInt(val);
+  const end = val + 120;
+  document.getElementById('frame-label').textContent = 'Frame ' + val;
+  document.getElementById('range-end').textContent = '→ Frame ' + end;
+  document.getElementById('time-label').textContent = (val/fps).toFixed(2) + 's → ' + (end/fps).toFixed(2) + 's';
+  clearTimeout(_debounce);
+  _debounce = setTimeout(function() { extractFrame(val); }, 80);
+}
+
+async function extractFrame(idx) {
+  try {
+    const r = await window.pywebview.api.extract_frame(videoPath, idx);
+    if (r) {
+      const img = document.getElementById('preview');
+      img.src = r + '?t=' + Date.now();
+      img.style.display = 'block';
+    }
+  } catch(e) {}
+}
+
+document.getElementById('go-btn').addEventListener('click', async function() {
+  this.disabled = true;
+  document.getElementById('status').textContent = 'Trimming 121 frames...';
+  const startFrame = parseInt(document.getElementById('slider').value);
+  const prompt = document.getElementById('prompt').value;
+  try {
+    await window.pywebview.api.trim_and_colorize(videoPath, startFrame, fps, prompt);
+  } catch(e) {
+    document.getElementById('status').textContent = 'Error: ' + e.message;
+  }
+  this.disabled = false;
+});
+
+setInterval(async function() {
+  try {
+    const s = await window.pywebview.api.get_status();
+    if (s) document.getElementById('status').textContent = s;
+  } catch(e) {}
+}, 1000);
+
+window.addEventListener('pywebviewready', function() {
+  document.getElementById('status').textContent = 'Ready';
+});
+</script>
+</body></html>

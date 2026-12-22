@@ -85,7 +85,13 @@ def run_rank0(args):
 
     subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)
     local_free = _free_gb()
-    remote_free = _free_gb("drawthings-mac")
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "api_server"))
+    from tb_detect import resolve_peer
+    try:
+        _peer = resolve_peer()
+    except Exception:
+        _peer = "drawthings-mac"
+    remote_free = _free_gb(_peer)
     print(f"[tp] RAM — local: {local_free:.1f} GB free, "
           f"remote: {remote_free:.1f} GB free", flush=True)
 

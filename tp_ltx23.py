@@ -36,7 +36,9 @@ from ltx_core_mlx.model.transformer.attention import Attention  # noqa: E402
 from ltx_core_mlx.model.transformer.feed_forward import FeedForward  # noqa: E402
 from ltx_core_mlx.model.transformer.transformer import BasicAVTransformerBlock  # noqa: E402
 
-HOST = "drawthings-mac"
+sys.path.insert(0, str(ROOT / "api_server"))
+from tb_detect import resolve_peer
+HOST = resolve_peer()
 RANK1_DIR = "ltx23-tp"
 RANK0_DIR = Path.home() / ".cache" / "ltx23_tp"
 MODEL_DIR = ROOT / "models" / "pinkcherry-ltx23-ssd"

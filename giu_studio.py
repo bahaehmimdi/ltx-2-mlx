@@ -881,48 +881,40 @@ print("done", flush=True)
             self._generating = False
 
     def _run_dentiste_batch(self, params):
+        import requests as _req
         seed = params.get("seed", 42)
         auto_deploy = params.get("auto_deploy", True)
         self.DENTISTE_ASSETS.mkdir(parents=True, exist_ok=True)
+        tmp = Path("/private/tmp/dentiste_ltx")
+        tmp.mkdir(parents=True, exist_ok=True)
 
         completed = []
         failed = []
         total = len(self.DENTISTE_VIDEOS)
 
         for idx, (name, prompt) in enumerate(self.DENTISTE_VIDEOS.items()):
-            pct_base = int(idx / total * 100)
+            pct_base = int(idx / total * 90)
             self._status(f"[{idx+1}/{total}] Generating {name}...", pct_base)
 
-            embed = _resolve_embed(prompt)
-            if not embed:
-                self._status(f"[{idx+1}/{total}] No embed for {name}, skipping", pct_base)
-                failed.append(name)
-                continue
-
-            gen_params = {
-                "mode": "t2v",
-                "prompt": prompt,
-                "width": 704,
-                "height": 480,
-                "num_frames": 97,
-                "fps": 24,
-                "seed": seed + idx,
-                "stage1_steps": 8,
-                "stage2_steps": 3,
-                "cfg": 1.0,
-                "stg": 0.0,
-                "rife_exp": 0,
-                "loras": [],
-                "anchors": [],
-                "enable_teacache": False,
-                "upscaler": "none",
-            }
-
+            out_mp4 = str(tmp / f"{name}_raw.mp4")
             try:
-                t0 = time.time()
-                result = self._gen_t2v(gen_params, embed, t0)
-                if result and result.get("output"):
-                    raw_path = str(OUTPUT_DIR / result["output"])
+                resp = _req.post("http://localhost:8420/v1/distributed/ltxv-duo", json={
+                    "prompt": prompt,
+                    "output_path": out_mp4,
+                    "width": 704, "height": 480, "num_frames": 97,
+                    "frame_rate": 24, "seed": seed + idx,
+                    "gen_mode": "distilled", "use_distributed": True,
+                    "low_ram": True, "stream": False,
+                }, timeout=600)
+                if resp.status_code != 200:
+                    self._status(f"[{idx+1}/{total}] Error {name}: HTTP {resp.status_code}", pct_base)
+                    failed.append(name)
+                    continue
+                data = resp.json()
+                raw_path = data.get("output_path", data.get("path", out_mp4))
+                if not os.path.exists(raw_path):
+                    raw_path = out_mp4
+                if os.path.exists(raw_path):
                     self._status(f"[{idx+1}/{total}] Watermarking {name}...", pct_base + 10)
                     self._watermark_and_compress(raw_path, name)
                     completed.append(name)

@@ -89,15 +89,14 @@ class RemoteBlockClient:
             self._sock = None
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "api_server"))
+from tb_detect import resolve_peer
+
 def resolve_tb_host() -> str:
-    out = subprocess.run(
-        ["ssh", "-G", "drawthings-mac"],
-        capture_output=True, text=True, timeout=5,
-    ).stdout
-    for line in out.splitlines():
-        if line.lower().startswith("hostname "):
-            return line.split(None, 1)[1].strip()
-    return "drawthings-mac"
+    try:
+        return resolve_peer()
+    except Exception:
+        return "drawthings-mac"
 
 
 def parse_args():
@@ -144,7 +143,7 @@ def main():
     embed_key = hashlib.sha1(args.prompt.encode()).hexdigest()[:12]
     if not (EMBED_CACHE / f"{embed_key}.safetensors").exists():
         print("[ramext] Encoding prompt with Gemma bf16...", flush=True)
-        ret = subprocess.run([sys.executable, str(ROOT / "encode_tp_gemma.py"), args.prompt])
+        ret = subprocess.run([sys.executable, str(ROOT / "encode_gemma_streaming.py"), args.prompt])
         if ret.returncode != 0:
             raise SystemExit(f"Gemma encoding failed (exit {ret.returncode})")
         subprocess.run(["sudo", "purge"], capture_output=True, timeout=10)

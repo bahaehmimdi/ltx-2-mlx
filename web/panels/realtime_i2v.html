@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Realtime I2V</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#111;color:#e0e0e0;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;height:100vh;display:flex;flex-direction:column}
+.top{display:flex;gap:8px;padding:8px;background:#1a1a1a;align-items:center;flex-wrap:wrap}
+.top button{background:#333;color:#fff;border:1px solid #555;padding:6px 14px;border-radius:4px;cursor:pointer;font-size:13px}
+.top button:hover{background:#444}
+.top button.go{background:#2d8cf0;border-color:#2d8cf0;font-weight:600}
+.top button.go:hover{background:#1a6fd1}
+.top button.go:disabled{opacity:.4;cursor:default}
+.top input[type=text]{flex:1;min-width:200px;background:#222;border:1px solid #444;color:#fff;padding:6px 10px;border-radius:4px;font-size:13px}
+.top select,.top input[type=number]{background:#222;border:1px solid #444;color:#fff;padding:4px 8px;border-radius:4px;font-size:13px;width:70px}
+.top label{font-size:12px;color:#999}
+.preview{flex:1;display:flex;align-items:center;justify-content:center;background:#000;position:relative;overflow:hidden}
+.preview canvas{max-width:100%;max-height:100%;object-fit:contain;image-rendering:pixelated}
+.preview .placeholder{color:#555;font-size:14px}
+.status{padding:6px 10px;background:#1a1a1a;font-size:12px;color:#888;display:flex;justify-content:space-between;align-items:center}
+.status .bar{height:3px;background:#333;border-radius:2px;flex:1;margin:0 10px;max-width:300px}
+.status .bar .fill{height:100%;background:#2d8cf0;border-radius:2px;transition:width .3s}
+.thumb{width:48px;height:48px;border-radius:4px;border:2px solid #444;object-fit:cover;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="top">
+  <button onclick="pickImage()">Image</button>
+  <img id="thumb" class="thumb" style="display:none" onclick="pickImage()">
+  <input type="text" id="prompt" placeholder="Animation prompt..." value="A beautiful scene with gentle motion, cinematic lighting, photorealistic">
+  <label>Res</label><select id="res"><option value="256">256</option><option value="384">384</option><option value="192">192</option></select>
+  <label>Frames</label><select id="frames"><option value="17">17</option><option value="33">33</option><option value="65">65</option><option value="121" selected>121</option></select>
+  <label>RIFE</label><select id="rife"><option value="0">off</option><option value="1">x2</option><option value="2" selected>x4</option><option value="3">x8</option></select>
+  <label>Steps</label><input type="number" id="steps" value="4" min="1" max="20" style="width:50px">
+  <label>S2</label><select id="s2steps"><option value="0">skip</option><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option></select>
+  <label>Seed</label><input type="number" id="seed" value="42" min="0" style="width:70px">
+  <button class="go" id="goBtn" onclick="generate()" disabled>Generate</button>
+</div>
+<div class="preview" id="previewArea">
+  <canvas id="canvas" style="display:none"></canvas>
+  <div class="placeholder" id="ph">Select an image to start</div>
+</div>
+<div class="status">
+  <span id="statusText">Ready</span>
+  <div class="bar"><div class="fill" id="progressFill" style="width:0%"></div></div>
+  <span id="timeText"></span>
+</div>
+
+<script>
+let imagePath = null;
+let animFrames = [];
+let animIdx = 0;
+let animTimer = null;
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+async function pickImage() {
+  const r = await window.pywebview.api.pick_image();
+  if (!r) return;
+  imagePath = r.path;
+  document.getElementById('thumb').src = 'data:image/png;base64,' + r.b64;
+  document.getElementById('thumb').style.display = 'block';
+  document.getElementById('ph').textContent = 'Ready — click Generate';
+  document.getElementById('goBtn').disabled = false;
+  showFrame(r.b64);
+}
+
+function showFrame(b64) {
+  const img = new Image();
+  img.onload = () => {
+    canvas.width = img.width;
+    canvas.height = img.height;
+    ctx.drawImage(img, 0, 0);
+    canvas.style.display = 'block';
+    document.getElementById('ph').style.display = 'none';
+  };
+  img.src = 'data:image/png;base64,' + b64;
+}
+
+function startAnim(fps) {
+  stopAnim();
+  if (animFrames.length < 2) return;
+  animIdx = 0;
+  animTimer = setInterval(() => {
+    showFrame(animFrames[animIdx]);
+    animIdx = (animIdx + 1) % animFrames.length;
+  }, 1000 / fps);
+}
+
+function stopAnim() {
+  if (animTimer) { clearInterval(animTimer); animTimer = null; }
+}
+
+async function generate() {
+  if (!imagePath) return;
+  stopAnim();
+  animFrames = [];
+  const btn = document.getElementById('goBtn');
+  btn.disabled = true;
+  const statusEl = document.getElementById('statusText');
+  const timeEl = document.getElementById('timeText');
+  const fillEl = document.getElementById('progressFill');
+  const res = parseInt(document.getElementById('res').value);
+  const frames = parseInt(document.getElementById('frames').value);
+  const rifeExp = parseInt(document.getElementById('rife').value);
+  const steps = parseInt(document.getElementById('steps').value);
+  const s2steps = parseInt(document.getElementById('s2steps').value);
+  const seed = parseInt(document.getElementById('seed').value);
+  const prompt = document.getElementById('prompt').value;
+
+  statusEl.textContent = 'Starting...';
+  fillEl.style.width = '0%';
+  const t0 = Date.now();
+
+  const update = () => { timeEl.textContent = ((Date.now()-t0)/1000).toFixed(0) + 's'; };
+  const timer = setInterval(update, 500);
+
+  // Poll for preview frames + check if preview anim is ready
+  let previewAnimStarted = false;
+  let pollTimer = setInterval(async () => {
+    const r = await window.pywebview.api.get_preview();
+    if (r) {
+      if (r.status) statusEl.textContent = r.status;
+      if (r.progress !== undefined) fillEl.style.width = r.progress + '%';
+      if (r.b64) showFrame(r.b64);
+    }
+    // Check if half-res RIFE preview is ready (plays while stage 2 runs)
+    if (!previewAnimStarted) {
+      const pf = await window.pywebview.api.get_all_frames();
+      if (pf && pf.length > 2) {
+        previewAnimStarted = true;
+        animFrames = pf;
+        startAnim(Math.min(12 * Math.pow(2, rifeExp), 30));
+      }
+    }
+  }, 500);
+
+  try {
+    const result = await window.pywebview.api.generate(imagePath, prompt, res, frames, rifeExp, steps, s2steps, seed);
+    clearInterval(pollTimer);
+    clearInterval(timer);
+
+    if (result.error) {
+      statusEl.textContent = 'Error: ' + result.error;
+      btn.disabled = false;
+      return;
+    }
+
+    statusEl.textContent = 'Loading frames...';
+    fillEl.style.width = '90%';
+
+    // Load all frames for animation
+    const framesData = await window.pywebview.api.get_all_frames();
+    if (framesData && framesData.length > 0) {
+      animFrames = framesData;
+      const outFps = result.fps || 48;
+      fillEl.style.width = '100%';
+      statusEl.textContent = `Done: ${animFrames.length}f @ ${outFps}fps — ${result.output}`;
+      timeEl.textContent = result.time + 's';
+      startAnim(Math.min(outFps, 30));
+    }
+  } catch (e) {
+    statusEl.textContent = 'Error: ' + e;
+    clearInterval(pollTimer);
+    clearInterval(timer);
+  }
+  btn.disabled = false;
+}
+
+window.addEventListener('pywebviewready', () => {
+  document.getElementById('ph').textContent = 'Select an image to start';
+});
+</script>
+</body>
+</html>

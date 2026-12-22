@@ -506,7 +506,15 @@ class Api:
     COLORIZE_LORA = str(Path.home() / "Documents/ltx-2.3-22b-ic-lora-colorization-0.9.safetensors")
 
     def _colorize_impl(self, params):
-        """Colorize: grayscale video → IC-LoRA colorization (local single-Mac, same as v2v flow)."""
+        """Colorize: grayscale → IC-LoRA reference conditioning (T2V + appended ref tokens)."""
+        from ltx_core_mlx.model.transformer.model import X0Model
+        from ltx_core_mlx.loader.block_streaming import StreamingLTXModel
+        from ltx_core_mlx.conditioning.types.latent_cond import LatentState, noise_latent_state
+        from ltx_core_mlx.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
+        from ltx_core_mlx.utils.positions import compute_video_positions
+        from ltx_core_mlx.components.patchifiers import compute_video_latent_shape, VideoLatentPatchifier
+        from ltx_pipelines_mlx.utils.samplers import denoise_loop
+
         t_total = time.time()
         input_path = self._input_paths.get("colorize") or params.get("input_file")
         if not input_path:
@@ -516,35 +524,121 @@ class Api:
         if not prompt:
             return {"error": "Prompt required (use COLORIZE format)"}
 
+        lora_str = params.get("colorize_lora_str", 1.0)
+        single_stage = params.get("colorize_single_stage", True)
+        H_half = (params.get("colorize_height", 544) // 32) * 32
+        W_half = (params.get("colorize_width", 960) // 32) * 32
+        n_frames = params.get("frames", 121)
+        n_frames = round((n_frames - 1) / 8) * 8 + 1
+        n_frames = max(9, min(257, n_frames))
+        seed = params.get("seed", 42)
+
         # Step 1: convert video to grayscale
         self._progress(2, "Converting to grayscale...")
         self._log("Converting video to grayscale...")
         gray_path = str(OUT_DIR / "colorize_gray.mp4")
         subprocess.run(
-            ["ffmpeg", "-y", "-i", input_path, "-vf", "format=gray",
+            ["ffmpeg", "-y", "-v", "error", "-i", input_path, "-vf", "format=gray",
              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", gray_path],
             capture_output=True)
         if not os.path.exists(gray_path):
             return {"error": "ffmpeg grayscale conversion failed"}
         self._log(f"Grayscale: {gray_path}")
 
-        # Step 2: run as V2V with the colorization LoRA (local pipeline)
-        lora_str = params.get("colorize_lora_str", 1.0)
-        single_stage = params.get("colorize_single_stage", True)
-        res_str = f"{params.get('colorize_height', 544)},{params.get('colorize_width', 960)}"
+        # Step 2: encode prompt (streamed Gemma)
+        self._progress(5, "Encoding prompt...")
+        v_pos, a_pos = self._encode_prompt(prompt, False)
+        if self._stop: return {"error": "Stopped"}
 
-        v2v_params = dict(params)
-        v2v_params["mode"] = "v2v"
-        v2v_params["resolution"] = res_str
-        v2v_params["v2v_strength"] = 0.8
-        v2v_params["enable_stage2"] = not single_stage
-        v2v_params["extra_loras"] = [{"path": self.COLORIZE_LORA, "strength": lora_str}]
-        self._input_paths["v2v"] = gray_path
+        # Step 3: encode grayscale as reference conditioning
+        self._progress(15, "Encoding reference video...")
+        self._log(f"Encoding grayscale reference @ {W_half}x{H_half}...")
+        ref_bcfhw, ref_n_frames = self._encode_video_frames(gray_path, H_half, W_half)
+        lF, lH, lW = compute_video_latent_shape(ref_n_frames, H_half, W_half)
+        ref_positions = compute_video_positions(ref_bcfhw.shape[2], ref_bcfhw.shape[3], ref_bcfhw.shape[4])
+        ref_tokens = ref_bcfhw.transpose(0, 2, 3, 4, 1).reshape(1, -1, 128)
+        mx.eval(ref_tokens, ref_positions)
+        del ref_bcfhw; gc.collect(); mx.clear_cache()
+        self._log(f"  Reference: {ref_tokens.shape[1]} tokens")
 
-        self._log(f"IC-LoRA colorization: {Path(self.COLORIZE_LORA).name} @ {lora_str}")
-        result = self._generate_impl(v2v_params)
-        result["total_time"] = f"{time.time() - t_total:.0f}s"
-        return result
+        ref_cond = VideoConditionByReferenceLatent(
+            reference_latent=ref_tokens,
+            reference_positions=ref_positions,
+            downscale_factor=1,
+            strength=1.0,
+        )
+
+        # Step 4: build T2V state + apply reference conditioning + noise
+        N1 = lF * lH * lW
+        C = 128
+        video_positions = compute_video_positions(lF, lH, lW, frame_rate=24.0)
+        mx.eval(video_positions)
+
+        state = LatentState(
+            latent=mx.zeros((1, N1, C), dtype=mx.bfloat16),
+            clean_latent=mx.zeros((1, N1, C), dtype=mx.bfloat16),
+            denoise_mask=mx.ones((1, N1, 1), dtype=mx.bfloat16),
+            positions=video_positions,
+        )
+        state = ref_cond.apply(state, (lF, lH, lW))
+        state = noise_latent_state(state, sigma=1.0, seed=seed)
+        mx.eval(state.latent, state.clean_latent, state.denoise_mask)
+        if state.positions is not None: mx.eval(state.positions)
+        if state.attention_mask is not None: mx.eval(state.attention_mask)
+        del ref_tokens, ref_positions, ref_cond; gc.collect(); mx.clear_cache()
+        self._log(f"Latent: F={lF}, H={lH}, W={lW}, gen={N1}, total={state.latent.shape[1]}")
+
+        n_audio = round(n_frames / 24.0 * 25)
+        audio_shape = (1, n_audio, C)
+        audio_state = LatentState(
+            latent=mx.zeros(audio_shape, dtype=mx.bfloat16),
+            clean_latent=mx.zeros(audio_shape, dtype=mx.bfloat16),
+            denoise_mask=mx.zeros((1, audio_shape[1], 1), dtype=mx.bfloat16),
+        )
+
+        # Step 5: load DiT with colorization LoRA + denoise
+        self._progress(25, "Loading DiT + LoRA...")
+        step_cfg = {"file": None, "sigmas": [1.0, 0.909375, 0.725, 0.421875, 0.0]}
+        s1_paths = [str(MODEL_DIR / "transformer-distilled.safetensors")]
+        from ltx_core_mlx.loader.block_streaming import BlockLoraSource
+        from ltx_core_mlx.loader.sd_ops import LTXV_LORA_COMFY_RENAMING_MAP, LTXV_LORA_BLOCK_PREFIX
+        s1_sources = [BlockLoraSource(
+            lora_path=Path(self.COLORIZE_LORA),
+            block_prefix=LTXV_LORA_BLOCK_PREFIX,
+            strength=lora_str,
+            sd_ops=LTXV_LORA_COMFY_RENAMING_MAP,
+        )]
+        config, dit, streamer = self._load_dit_streamed(s1_paths)
+        model = StreamingLTXModel(dit, streamer, lora_sources=s1_sources)
+        x0model = X0Model(model)
+        mx.eval(model.parameters())
+        mx.set_cache_limit(0)
+
+        sigmas = step_cfg["sigmas"]
+        self._progress(30, f"Denoising ({len(sigmas)-1} steps)...")
+        self._log(f"IC-LoRA colorize: {len(sigmas)-1} steps, LoRA={lora_str}")
+        t0 = time.time()
+        result = denoise_loop(
+            model=x0model, video_state=state, audio_state=audio_state,
+            video_text_embeds=v_pos, audio_text_embeds=a_pos,
+            sigmas=sigmas, video_positions=None, show_progress=False,
+        )
+        mx.eval(result.video_latent)
+        dt = time.time() - t0
+        self._progress(70, f"Denoised in {dt:.0f}s")
+        self._log(f"Denoised in {dt:.0f}s")
+
+        gen_video = result.video_latent[:, :N1, :]
+        del x0model, model, streamer, dit, result, state, audio_state
+        gc.collect(); mx.clear_cache()
+
+        # Step 6: decode + mux
+        H_full, W_full = lH, lW
+        mp4_path, last_frame = self._decode_video_and_mux(gen_video, None, lF, H_full, W_full, C, params)
+        elapsed = time.time() - t_total
+        self._progress(100, f"Done ({elapsed:.0f}s)")
+        self._log(f"Colorized: {mp4_path} ({elapsed:.0f}s)")
+        return {"video_path": mp4_path, "total_time": f"{elapsed:.0f}s"}
 
     def _load_vae_encoder(self):
         from ltx_core_mlx.model.video_vae.video_vae import VideoEncoder
