@@ -227,29 +227,27 @@ class TinyDecoder(nn.Module):
             x = mb(x, past)
         return x
 
-    def _decode_parallel(self, x):
-        """Decode all frames in parallel. x: (NT, H, W, C) NHWC."""
-        N_orig = 1
-
+    def _decode_parallel(self, x, N):
+        """Decode all frames in parallel. x: (NT, H, W, C) NHWC, N=batch size."""
         x = self.clamp(x)
         x = nn.relu(self.conv_in(x))
 
-        # Block 0
-        x = self._apply_memblocks_parallel(x, N_orig, [self.mb0_0, self.mb0_1, self.mb0_2])
+        # Block 0 (T frames per batch)
+        x = self._apply_memblocks_parallel(x, N, [self.mb0_0, self.mb0_1, self.mb0_2])
         x = _upsample_2x(x)
-        x = self.tgrow0(x)
+        x = self.tgrow0(x)  # NT -> NT*2
         x = self.conv0_out(x)
 
-        # Block 1
-        x = self._apply_memblocks_parallel(x, N_orig, [self.mb1_0, self.mb1_1, self.mb1_2])
+        # Block 1 (T*2 frames per batch)
+        x = self._apply_memblocks_parallel(x, N, [self.mb1_0, self.mb1_1, self.mb1_2])
         x = _upsample_2x(x)
-        x = self.tgrow1(x)
+        x = self.tgrow1(x)  # NT*2 -> NT*4
         x = self.conv1_out(x)
 
-        # Block 2
-        x = self._apply_memblocks_parallel(x, N_orig, [self.mb2_0, self.mb2_1, self.mb2_2])
+        # Block 2 (T*4 frames per batch)
+        x = self._apply_memblocks_parallel(x, N, [self.mb2_0, self.mb2_1, self.mb2_2])
         x = _upsample_2x(x)
-        x = self.tgrow2(x)
+        x = self.tgrow2(x)  # NT*4 -> NT*8
         x = self.conv2_out(x)
 
         # Final
@@ -269,7 +267,7 @@ class TinyDecoder(nn.Module):
         # BCFHW -> (BF, H, W, C) NHWC for MLX Conv2d
         x = latent.transpose(0, 2, 3, 4, 1).reshape(B * F, H, W, C)
 
-        x = self._decode_parallel(x)
+        x = self._decode_parallel(x, B)
 
         # pixel_shuffle in NHWC: (BF_out, H', W', 3*p^2) -> (BF_out, H'*p, W'*p, 3)
         x = _pixel_shuffle_nhwc(x, self.patch_size)
