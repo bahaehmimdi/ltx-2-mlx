@@ -25,6 +25,7 @@ OUTDIR.mkdir(parents=True, exist_ok=True)
 
 MODEL_DIR = sorted((Path.home() / ".cache/huggingface/hub/models--dgrauet--ltx-2.5-mlx/snapshots").glob("*"))[-1]
 LORA_PATH = Path.home() / "outputs/fee/lora/ohwxfee_02000.safetensors"
+MOTION_LORA = Path.home() / "Documents/mvmt_ltx_25_500.safetensors"
 
 PROMPT = (
     "Ohwxfee, a beautiful young fairy woman with long, intricately braided brown hair adorned with delicate flowers. "
@@ -118,7 +119,7 @@ def main():
     log("Fee Portrait — LoRA + Two-Mac + Temporal-Only VAE")
     log(f"Prompt: {PROMPT[:80]}...")
     log(f"{WIDTH}x{HEIGHT}, {FRAMES}f, {FPS}fps, seed={SEED}, steps={S1_STEPS}+{S2_STEPS}")
-    log(f"LoRA: {LORA_PATH.name}")
+    log(f"LoRA: {LORA_PATH.name} + {MOTION_LORA.name}")
     log("=" * 60)
 
     _patch_temporal_only()
@@ -137,7 +138,7 @@ def main():
             self.dit.set_compute_dtype(mx.bfloat16)
 
     pipe = _P(model_dir=str(MODEL_DIR), low_memory=True, low_ram_streaming=True)
-    pipe._pending_loras = [(str(LORA_PATH), 1.0)]
+    pipe._pending_loras = [(str(LORA_PATH), 1.0), (str(MOTION_LORA), 1.0)]
 
     log("Encoding prompt with Gemma 4...")
     t0 = time.time()
