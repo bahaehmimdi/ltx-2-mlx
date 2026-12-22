@@ -333,54 +333,16 @@ class TinyDecoder(nn.Module):
         x = x[:, self.frames_to_trim:]
         return x.transpose(0, 1, 4, 2, 3)  # (B, T, 3, H, W)
 
-    # ── Enhanced decode: 8 inference-time quality improvements ──
-
-    def _decode_parallel_multiscale(self, x, N):
-        """Like _decode_parallel but returns intermediate features for multi-scale fusion."""
-        x = self.clamp(x)
-        x = nn.relu(self.conv_in(x))
-
-        x = self._apply_memblocks_parallel(x, N, [self.mb0_0, self.mb0_1, self.mb0_2])
-        x = _upsample_2x(x)
-        x = self.tgrow0(x)
-        x = self.conv0_out(x)
-        feat0 = x  # (NT*2, H*2, W*2, 128)
-
-        x = self._apply_memblocks_parallel(x, N, [self.mb1_0, self.mb1_1, self.mb1_2])
-        x = _upsample_2x(x)
-        x = self.tgrow1(x)
-        x = self.conv1_out(x)
-        feat1 = x  # (NT*4, H*4, W*4, 64)
-
-        # #2: Double-pass block 2 (feature refinement)
-        x = self._apply_memblocks_parallel(x, N, [self.mb2_0, self.mb2_1, self.mb2_2])
-        x_pre_up = x
-        x = self._apply_memblocks_parallel(x, N, [self.mb2_0, self.mb2_1, self.mb2_2])
-        x = 0.5 * x + 0.5 * x_pre_up  # blend double-pass with single-pass
-        x = _upsample_2x(x)
-        x = self.tgrow2(x)
-        x = self.conv2_out(x)
-
-        # #8: Adaptive spatial attention (channel squeeze-excite, parameter-free)
-        channel_mean = mx.mean(x, axis=(1, 2), keepdims=True)  # (NT*8, 1, 1, C)
-        channel_std = mx.sqrt(mx.var(x, axis=(1, 2), keepdims=True) + 1e-5)
-        x = x * mx.sigmoid((x - channel_mean) / channel_std)  # soft attention
-
-        x = nn.relu(x)
-        x = self.conv_out(x)
-        return x, feat0, feat1
+    # ── Enhanced decode: faithful quality improvements ──
 
     def decode_enhanced(self, latent: mx.array) -> mx.array:
-        """Enhanced decode with 8 quality improvements.
+        """Enhanced decode — same network output, better precision + mild post-processing.
 
-        #2  Double-pass final block (feature refinement)
-        #3  Neighborhood attention (local window self-attention post pixel-shuffle)
-        #4  Multi-scale feature fusion (blend block outputs at final resolution)
-        #5  High-frequency preservation (Laplacian unsharp mask)
-        #6  Temporal consistency (bilateral temporal filter)
-        #7  FP32 accumulation (all computation in float32)
-        #8  Adaptive spatial attention (channel squeeze-excite)
-        #9  Edge-aware reconstruction (Sobel-guided sharpening)
+        Only modifications that preserve fidelity to the original network output:
+        #7  FP32 accumulation (reduces quantization noise in residuals)
+        #5  Mild high-frequency preservation (gentle unsharp mask, strength 0.5)
+        #6  Temporal consistency (bilateral filter reduces flicker)
+        #9  Gentle edge-aware sharpening (Sobel-guided, strength 0.2)
 
         Args:
             latent: (B, 128, F, H, W) — LTX pipeline video latent.
@@ -389,63 +351,35 @@ class TinyDecoder(nn.Module):
         """
         B, C, F, H, W = latent.shape
 
-        # #7: FP32 accumulation — cast everything to float32
+        # #7: FP32 accumulation — same decode, just float32 precision
         x = latent.astype(mx.float32).transpose(0, 2, 3, 4, 1).reshape(B * F, H, W, C)
-
-        x, feat0, feat1 = self._decode_parallel_multiscale(x, B)
-
+        x = self._decode_parallel(x, B)
         x = _pixel_shuffle_nhwc(x, self.patch_size)
-        # x: (NT_out, H_out, W_out, 3) NHWC
+        x = mx.clip(x, 0, 1)
+
         H_out, W_out = x.shape[1], x.shape[2]
         NT_out = x.shape[0]
         T_out = NT_out // B
-
-        # #4: Multi-scale feature fusion
-        # feat1 is (NT*4, H*4, W*4, 64) — half temporal, quarter spatial of output
-        # Project to 3ch: take first 63 channels (divisible by 3), mean across groups
-        f1_trim = feat1[..., :63]
-        f1_rgb = f1_trim.reshape(feat1.shape[0], feat1.shape[1], feat1.shape[2], 3, 21).mean(axis=-1)
-        f1_rgb = (f1_rgb - f1_rgb.min()) / (f1_rgb.max() - f1_rgb.min() + 1e-8)
-        # Temporal: feat1 has NT*4 frames, output has NT*8 — repeat each frame 2x
-        f1_rgb = mx.repeat(f1_rgb, 2, axis=0)
-        # Spatial: upsample to output resolution (feat is at H*4, output at H*8*patch=H*32)
-        for _ in range(3):  # 8x spatial upsample (2^3)
-            f1_rgb = _upsample_2x(f1_rgb)
-        # Crop to match (rounding)
-        f1_rgb = f1_rgb[:NT_out, :H_out, :W_out, :]
-        # Blend: mostly main output, hint of multi-scale structure
-        x = 0.85 * x + 0.15 * f1_rgb
-
-        x = mx.clip(x, 0, 1)
-
-        # Reshape to (B, T, H, W, 3)
         x = x.reshape(B, T_out, H_out, W_out, 3)
         x = x[:, self.frames_to_trim:]
         T_final = x.shape[1]
 
-        # #5: High-frequency preservation (unsharp mask via separable box blur)
+        # #5 + #9: Gentle sharpening (unsharp mask + edge-guided boost)
         x_flat = x.reshape(B * T_final, H_out, W_out, 3)
         blurred = _box_blur_nhwc(x_flat, 5)
         high_freq = x_flat - blurred
-        x_flat = x_flat + 1.2 * high_freq
+        x_flat = x_flat + 0.5 * high_freq  # mild unsharp
 
-        # #9: Edge-aware reconstruction (Sobel-guided sharpening)
-        edges = _sobel_magnitude_nhwc(x_flat)  # (N, H, W, 1)
-        edge_boost = mx.clip(edges * 4.0, 0, 1)
-        x_flat = x_flat + 0.4 * high_freq * edge_boost
+        edges = _sobel_magnitude_nhwc(x_flat)
+        edge_boost = mx.clip(edges * 3.0, 0, 1)
+        x_flat = x_flat + 0.2 * high_freq * edge_boost  # gentle edge sharpening
 
-        x_flat = mx.clip(x_flat, 0, 1)
+        x = mx.clip(x_flat, 0, 1).reshape(B, T_final, H_out, W_out, 3)
 
-        # #3: Neighborhood attention (5x5 local window, parameter-free)
-        x_flat = _local_attention_nhwc(x_flat, window=5)
-
-        x = x_flat.reshape(B, T_final, H_out, W_out, 3)
-
-        # #6: Temporal consistency (symmetric bilateral temporal filter)
-        alpha = 0.12
+        # #6: Temporal consistency (bilateral — blend only similar neighbors)
+        alpha = 0.1
         x_prev = mx.concatenate([x[:, :1], x[:, :-1]], axis=1)
         x_next = mx.concatenate([x[:, 1:], x[:, -1:]], axis=1)
-        # Weight by similarity (bilateral: blend more if frames are similar)
         diff_prev = mx.mean(mx.abs(x - x_prev), axis=(-1, -2, -3), keepdims=True)
         diff_next = mx.mean(mx.abs(x - x_next), axis=(-1, -2, -3), keepdims=True)
         w_prev = mx.exp(-diff_prev * 20) * alpha
